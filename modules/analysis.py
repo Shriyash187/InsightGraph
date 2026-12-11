@@ -15,6 +15,7 @@ import pandas as pd
 
 from modules.cleaning import clean_whitespace, is_missing_value
 from modules.gkg import (
+    extract_gkg_batch_timestamp,
     parse_gkg_date,
     parse_gkg_name_offset_list,
     parse_gkg_v1_list,
@@ -83,11 +84,11 @@ def detect_analysis_schema(df: pd.DataFrame) -> str:
 
 
 def _resolve_date_series(df: pd.DataFrame) -> tuple[pd.Series, Optional[str]]:
-    """Return a clean timezone-naive datetime64[ns] Series and the source column name."""
+    """Return a clean timezone-naive source publication datetime64[ns] Series and column name."""
     if df.empty:
         return pd.Series(dtype="datetime64[ns]", index=df.index), None
 
-    for candidate in ("gkg_date", "gkg_date_utc", "published_at"):
+    for candidate in ("gkg_publication_date", "gkg_date", "gkg_date_utc", "published_at"):
         if candidate in df.columns:
             dt = pd.to_datetime(df[candidate], errors="coerce")
             if getattr(dt.dt, "tz", None) is not None:
@@ -100,6 +101,38 @@ def _resolve_date_series(df: pd.DataFrame) -> tuple[pd.Series, Optional[str]]:
         return pd.Series(dt, index=df.index), "V2.1DATE"
 
     return pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]"), None
+
+
+def _resolve_batch_series(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """Return (batch_id_series, batch_timestamp_utc_series) from GKG columns or GKGRECORDID."""
+    if df.empty:
+        return (
+            pd.Series(dtype="string", index=df.index),
+            pd.Series(dtype="datetime64[ns, UTC]", index=df.index),
+        )
+
+    if "gkg_batch_timestamp_utc" in df.columns and "gkg_batch_id" in df.columns:
+        b_id = df["gkg_batch_id"].astype("string")
+        b_ts = pd.to_datetime(df["gkg_batch_timestamp_utc"], utc=True, errors="coerce")
+        return b_id, b_ts
+
+    if "GKGRECORDID" in df.columns:
+        extracted = [extract_gkg_batch_timestamp(v) for v in df["GKGRECORDID"]]
+        b_ids = [pair[0] for pair in extracted]
+        b_tss = [pair[1] if pair[1] is not None else pd.NaT for pair in extracted]
+        return (
+            pd.Series(b_ids, index=df.index, dtype="string"),
+            pd.Series(pd.to_datetime(b_tss, utc=True), index=df.index),
+        )
+
+    if "source_batch_id" in df.columns:
+        b_id = df["source_batch_id"].astype("string")
+        return b_id, pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns, UTC]")
+
+    return (
+        pd.Series([None] * len(df), index=df.index, dtype="string"),
+        pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns, UTC]"),
+    )
 
 
 def _coerce_naive_timestamp(val: Any) -> Optional[pd.Timestamp]:
@@ -332,6 +365,7 @@ def compute_dataset_overview(
         return {
             "schema_type": schema_type,
             "total_records": 0,
+            "total_batches": 0,
             "total_unique_sources": 0,
             "missing_source_records": 0,
             "total_unique_themes": 0,
@@ -340,10 +374,16 @@ def compute_dataset_overview(
             "records_with_persons": 0,
             "total_unique_organizations": 0,
             "records_with_organizations": 0,
+            "total_unique_entities": 0,
             "earliest_date": None,
             "latest_date": None,
+            "earliest_publication_date": None,
+            "latest_publication_date": None,
+            "earliest_batch_date": None,
+            "latest_batch_date": None,
             "date_column_used": None,
             "unique_timestamps_count": 0,
+            "unique_batch_timestamps_count": 0,
             "valid_date_records": 0,
             "missing_date_records": 0,
         }
@@ -366,10 +406,23 @@ def compute_dataset_overview(
 
     dt_series, date_col = _resolve_date_series(scoped)
     valid_dt = dt_series.dropna()
+    earliest_pub = valid_dt.min() if not valid_dt.empty else None
+    latest_pub = valid_dt.max() if not valid_dt.empty else None
+
+    batch_ids, batch_ts = _resolve_batch_series(scoped)
+    valid_batch_ids = batch_ids.dropna()
+    valid_batch_ts = batch_ts.dropna()
+    if "source_batch_id" in scoped.columns and scoped["source_batch_id"].notna().any():
+        total_batches = int(scoped["source_batch_id"].dropna().nunique())
+    elif not valid_batch_ids.empty:
+        total_batches = int(valid_batch_ids.nunique())
+    else:
+        total_batches = 1
 
     return {
         "schema_type": schema_type,
         "total_records": int(total_records),
+        "total_batches": total_batches,
         "total_unique_sources": unique_sources,
         "missing_source_records": missing_sources,
         "total_unique_themes": int(unique_themes),
@@ -378,10 +431,16 @@ def compute_dataset_overview(
         "records_with_persons": records_with_persons,
         "total_unique_organizations": int(unique_orgs),
         "records_with_organizations": records_with_organizations,
-        "earliest_date": valid_dt.min() if not valid_dt.empty else None,
-        "latest_date": valid_dt.max() if not valid_dt.empty else None,
+        "total_unique_entities": int(unique_people + unique_orgs),
+        "earliest_date": earliest_pub,
+        "latest_date": latest_pub,
+        "earliest_publication_date": earliest_pub,
+        "latest_publication_date": latest_pub,
+        "earliest_batch_date": valid_batch_ts.min() if not valid_batch_ts.empty else None,
+        "latest_batch_date": valid_batch_ts.max() if not valid_batch_ts.empty else None,
         "date_column_used": date_col,
         "unique_timestamps_count": int(valid_dt.nunique()),
+        "unique_batch_timestamps_count": int(valid_batch_ts.nunique()),
         "valid_date_records": int(len(valid_dt)),
         "missing_date_records": int(dt_series.isna().sum()),
     }
@@ -464,20 +523,20 @@ def analyze_coverage_over_time(
     start_date: Optional[Any] = None,
     end_date: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Compute batch-level summary plus daily, weekly, and monthly coverage trends."""
+    """Compute publication-time trends and GDELT batch-time ingestion coverage."""
     scoped = _filter_by_date_range(df, start_date=start_date, end_date=end_date)
     dt_series, date_col = _resolve_date_series(scoped)
     valid_mask = dt_series.notna()
     valid_dt = dt_series.loc[valid_mask]
     missing_dates = int(dt_series.isna().sum())
     unique_ts = int(valid_dt.nunique())
-    is_single_batch = len(valid_dt) > 0 and unique_ts == 1
+    is_single_pub = len(valid_dt) > 0 and unique_ts == 1
 
     if not valid_dt.empty:
         sources, _ = _resolve_source_series(scoped.loc[valid_mask])
-        batch_frame = pd.DataFrame({"timestamp": valid_dt, "source": sources})
+        pub_frame = pd.DataFrame({"timestamp": valid_dt, "source": sources})
         batches = (
-            batch_frame.groupby("timestamp", as_index=False)
+            pub_frame.groupby("timestamp", as_index=False)
             .agg(
                 record_count=("source", "size"),
                 unique_sources=("source", lambda s: int(s[s != "Unknown"].nunique())),
@@ -490,12 +549,92 @@ def analyze_coverage_over_time(
 
     note = ""
     if len(valid_dt) == 0:
-        note = "No valid publication timestamps are available for temporal analysis."
-    elif is_single_batch:
+        note = "No valid source publication timestamps are available for publication-time analysis."
+    elif is_single_pub:
         note = (
-            f"This dataset contains a single 15-minute collection batch ({valid_dt.iloc[0]}) "
-            f"with {len(valid_dt):,} records. Time-series trend charts are withheld until "
-            "multiple distinct collection timestamps are combined."
+            f"All {len(valid_dt):,} dated records share a single source publication timestamp "
+            f"({valid_dt.iloc[0]}). Publication-time trend charts are withheld until multiple "
+            "distinct publication timestamps are available."
+        )
+
+    # Batch-time analysis (from GKGRECORDID batch timestamp, UTC)
+    batch_ids, batch_ts_series = _resolve_batch_series(scoped)
+    valid_b_mask = batch_ts_series.notna()
+    valid_b_ts = batch_ts_series.loc[valid_b_mask]
+    unique_batch_ts = int(valid_b_ts.nunique())
+    is_single_batch_ts = len(valid_b_ts) > 0 and unique_batch_ts == 1
+
+    if not valid_b_ts.empty:
+        b_sources, _ = _resolve_source_series(scoped.loc[valid_b_mask])
+        b_frame = pd.DataFrame(
+            {
+                "batch_id": batch_ids.loc[valid_b_mask].fillna(""),
+                "batch_timestamp_utc": valid_b_ts,
+                "source": b_sources,
+            }
+        )
+        batch_timeline = (
+            b_frame.groupby(["batch_id", "batch_timestamp_utc"], as_index=False)
+            .agg(
+                record_count=("source", "size"),
+                unique_sources=("source", lambda s: int(s[s != "Unknown"].nunique())),
+            )
+            .sort_values("batch_timestamp_utc")
+            .reset_index(drop=True)
+        )
+        diffs = batch_timeline["batch_timestamp_utc"].diff().dt.total_seconds() / 60.0
+        batch_timeline["gap_minutes_from_prev"] = diffs
+        batch_timeline["missing_15min_slots"] = (
+            ((diffs / 15.0) - 1.0).clip(lower=0).fillna(0).round().astype(int)
+        )
+        batch_timeline["is_gap_detected"] = batch_timeline["missing_15min_slots"] > 0
+        missing_gaps_count = int(batch_timeline["is_gap_detected"].sum())
+
+        b_naive = valid_b_ts.dt.tz_convert("UTC").dt.tz_localize(None)
+        b_labels, b_pstart = _format_period_series(b_naive, "D")
+        b_daily_frame = pd.DataFrame(
+            {
+                "period": b_labels,
+                "period_start": b_pstart,
+                "batch_id": batch_ids.loc[valid_b_mask],
+                "source": b_sources,
+            }
+        )
+        batch_daily = (
+            b_daily_frame.groupby(["period", "period_start"], as_index=False)
+            .agg(
+                batch_count=("batch_id", "nunique"),
+                article_count=("source", "size"),
+                unique_sources=("source", lambda s: int(s[s != "Unknown"].nunique())),
+            )
+            .sort_values("period_start")
+            .reset_index(drop=True)
+        )
+    else:
+        batch_timeline = pd.DataFrame(
+            columns=[
+                "batch_id",
+                "batch_timestamp_utc",
+                "record_count",
+                "unique_sources",
+                "gap_minutes_from_prev",
+                "missing_15min_slots",
+                "is_gap_detected",
+            ]
+        )
+        batch_daily = pd.DataFrame(
+            columns=["period", "period_start", "batch_count", "article_count", "unique_sources"]
+        )
+        missing_gaps_count = 0
+
+    batch_note = ""
+    if len(valid_b_ts) == 0:
+        batch_note = "No GKG batch timestamps (GKGRECORDID prefixes) are available in this dataset."
+    elif is_single_batch_ts:
+        batch_note = (
+            f"This dataset contains a single 15-minute GDELT batch ({valid_b_ts.iloc[0]}) "
+            f"with {len(valid_b_ts):,} records. Batch-time trend charts are withheld until "
+            "multiple GDELT batches are combined."
         )
 
     return {
@@ -509,8 +648,17 @@ def analyze_coverage_over_time(
         "missing_date_records": missing_dates,
         "earliest_date": valid_dt.min() if not valid_dt.empty else None,
         "latest_date": valid_dt.max() if not valid_dt.empty else None,
-        "is_single_timestamp_batch": is_single_batch,
+        "is_single_timestamp_batch": is_single_pub,
         "note": note,
+        # Batch-time perspective
+        "batch_timeline": batch_timeline,
+        "batch_daily": batch_daily,
+        "unique_batch_timestamps_count": unique_batch_ts,
+        "is_single_batch_timestamp": is_single_batch_ts,
+        "missing_batch_gaps_count": missing_gaps_count,
+        "earliest_batch_date": valid_b_ts.min() if not valid_b_ts.empty else None,
+        "latest_batch_date": valid_b_ts.max() if not valid_b_ts.empty else None,
+        "batch_note": batch_note,
     }
 
 
@@ -1011,6 +1159,11 @@ def _format_matching_records(
         if "GKGRECORDID" in df.columns
         else ("article_id" if "article_id" in df.columns else None)
     )
+    batch_col = (
+        "source_batch_id"
+        if "source_batch_id" in df.columns
+        else ("gkg_batch_id" if "gkg_batch_id" in df.columns else None)
+    )
     url_col = (
         "DocumentIdentifier"
         if "DocumentIdentifier" in df.columns
@@ -1035,6 +1188,9 @@ def _format_matching_records(
             "persons": ", ".join(disp for _, disp in persons_lists[pos]),
             "organizations": ", ".join(disp for _, disp in orgs_lists[pos]),
         }
+        if batch_col:
+            raw_bid = df[batch_col].iloc[pos]
+            row_dict["batch_id"] = None if is_missing_value(raw_bid) else str(raw_bid)
         if has_title:
             raw_title = df["title"].iloc[pos]
             row_dict["title"] = None if is_missing_value(raw_title) else str(raw_title)
@@ -1043,9 +1199,15 @@ def _format_matching_records(
             break
 
     out = pd.DataFrame(rows)
-    if has_title and not out.empty:
-        ordered = ["record_id", "date_time", "publisher", "title", "url", "themes", "persons", "organizations"]
-        out = out[ordered]
+    if not out.empty:
+        base_cols = ["record_id"]
+        if batch_col:
+            base_cols.append("batch_id")
+        base_cols.extend(["date_time", "publisher"])
+        if has_title:
+            base_cols.append("title")
+        base_cols.extend(["url", "themes", "persons", "organizations"])
+        out = out[[c for c in base_cols if c in out.columns]]
     return out
 
 

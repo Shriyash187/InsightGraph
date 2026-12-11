@@ -159,6 +159,29 @@ def _safe_float(value: Any) -> Optional[float]:
         return None
 
 
+def extract_gkg_batch_timestamp(
+    record_id: Any,
+) -> tuple[Optional[str], Optional[pd.Timestamp]]:
+    """Extract the 14-digit GKG batch ID and UTC batch timestamp from GKGRECORDID.
+
+    Per the GKG 2.1 codebook, the first 14 digits of GKGRECORDID (YYYYMMDDHHMMSS-X/-TX)
+    represent the UTC timestamp of the GDELT 15-minute update batch.
+    Returns (batch_id_str, batch_timestamp_utc).
+    """
+    if is_missing_value(record_id):
+        return None, None
+    raw = str(record_id).strip()
+    if len(raw) < 14 or not raw[:14].isdigit():
+        return None, None
+    if "-" in raw and not GKG_RECORD_ID_RE.match(raw):
+        return None, None
+    batch_id = raw[:14]
+    parsed = pd.to_datetime(batch_id, format="%Y%m%d%H%M%S", utc=True, errors="coerce")
+    if pd.isna(parsed):
+        return None, None
+    return batch_id, parsed
+
+
 def parse_gkg_date(value: Any) -> tuple[Optional[pd.Timestamp], Optional[str]]:
     """Parse a documented GKG 2.1 V2.1DATE value (YYYYMMDDHHMMSS or 0).
 
@@ -790,7 +813,18 @@ def parse_gkg_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int],
         "coordinate_issues": 0,
     }
 
-    # Preserve raw V2.1DATE string; parse source date without forcing UTC; keep ETL time in UTC
+    # 1. GKG batch timestamp (first 14 digits of GKGRECORDID, UTC per GKG 2.1 codebook)
+    batch_ids: list[Optional[str]] = []
+    batch_timestamps: list[Any] = []
+    for rec_id in working["GKGRECORDID"]:
+        b_id, b_ts = extract_gkg_batch_timestamp(rec_id)
+        batch_ids.append(b_id)
+        batch_timestamps.append(b_ts if b_ts is not None else pd.NaT)
+
+    working["gkg_batch_id"] = pd.Series(batch_ids, index=working.index, dtype="string")
+    working["gkg_batch_timestamp_utc"] = pd.to_datetime(batch_timestamps, utc=True)
+
+    # 2. Source publication timestamp (V2.1DATE, timezone-naive, never invented)
     parsed_dates: list[Any] = []
     date_errors: list[Optional[str]] = []
     for val in working["V2.1DATE"]:
@@ -807,7 +841,11 @@ def parse_gkg_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int],
         elif err is not None:
             stats["dates_invalid"] += 1
 
-    working["gkg_date"] = pd.to_datetime(parsed_dates)
+    pub_series = pd.to_datetime(parsed_dates)
+    working["gkg_publication_date"] = pub_series
+    working["gkg_date"] = pub_series
+
+    # 3. ETL processing timestamp (UTC when InsightGraph processed the record)
     working["etl_processed_at_utc"] = pd.Timestamp.now(tz="UTC")
 
     # SourceCollectionIdentifier integer + label

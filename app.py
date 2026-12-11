@@ -1,4 +1,4 @@
-"""InsightGraph — Phase 1 Ingestion/ETL & Phase 2 Exploratory Analytics Streamlit App."""
+"""InsightGraph — Phase 1 Ingestion, Phase 2 Analytics & Phase 3 Multi-Batch Streamlit App."""
 
 from __future__ import annotations
 
@@ -18,10 +18,25 @@ from modules.analysis import (
     load_processed_parquet,
     run_full_analysis,
 )
-from modules.etl import ETLResult, run_etl
+from modules.etl import (
+    ETLResult,
+    discover_raw_gkg_batches,
+    ingest_gkg_batches,
+    run_etl,
+)
 from modules.gkg import GKG_21_COLUMNS
+from modules.gkg_downloader import (
+    LASTUPDATE_URL,
+    MASTERFILELIST_URL,
+    download_gkg_batches,
+)
 from modules.loader import DataIngestionError, load_dataset
 from modules.schema import STANDARD_SCHEMA_FIELDS, detect_schema
+from modules.storage import (
+    ensure_storage_dirs,
+    list_processed_batches,
+    load_combined_batches,
+)
 from modules.validation import validate_dataset
 
 DATA_OUTPUT_DIR = Path("data")
@@ -230,26 +245,38 @@ def _render_phase1_ingestion_tab(
 
 
 def _render_phase2_analytics_tab() -> None:
-    """Render the focused Phase 2 Exploratory Data Analytics tab."""
-    st.subheader("Exploratory Data Analytics (Phase 2)")
+    """Render the focused Exploratory Data Analytics tab (single or combined historical batches)."""
+    st.subheader("Exploratory Data Analytics")
     st.caption(
-        "Reads processed Parquet datasets directly from `data/processed/` without re-running ETL."
+        "Reads processed Parquet batches directly from `data/processed/` without re-running ETL."
     )
 
-    parquet_files = list_processed_datasets(DATA_OUTPUT_DIR / "processed")
-    if not parquet_files:
+    batches_table = list_processed_batches(DATA_OUTPUT_DIR, include_standalone=True)
+    batch_only_files = sorted((DATA_OUTPUT_DIR / "processed" / "batches").glob("*.parquet"))
+    standalone_files = list_processed_datasets(DATA_OUTPUT_DIR / "processed")
+    all_parquet_files = batch_only_files + [
+        p for p in standalone_files if p not in batch_only_files
+    ]
+
+    if not all_parquet_files and batches_table.empty:
         st.info(
             "No processed Parquet datasets found in `data/processed/`. "
-            "Run the Phase 1 ETL pipeline first to generate a Parquet dataset."
+            "Run Phase 1 ETL or Phase 3 Batch Ingestion first."
         )
         return
 
-    file_options = {p.name: p for p in parquet_files}
-    ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([3, 1, 1])
-    selected_name = ctrl_col1.selectbox(
-        "Select Processed Parquet Dataset",
-        options=list(file_options.keys()),
+    scope_options = ["Single Processed Parquet"]
+    if not batches_table.empty:
+        scope_options.append("Combined Historical Batches")
+
+    dataset_scope = st.radio(
+        "Dataset Scope",
+        options=scope_options,
+        horizontal=True,
+        key="phase2_dataset_scope",
     )
+
+    ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([3, 1, 1])
     top_n = ctrl_col2.slider("Top N items", min_value=5, max_value=30, value=15)
     freq_label = ctrl_col3.selectbox(
         "Time Granularity",
@@ -257,19 +284,68 @@ def _render_phase2_analytics_tab() -> None:
         index=0,
     )
     freq_code = freq_label.split("(")[-1].rstrip(")")
-    selected_path = file_options[selected_name]
 
-    run_key = (str(selected_path), top_n, freq_code)
+    selected_path: Path | None = None
+    include_standalone_in_combined = True
+    batch_start_filter: str = ""
+    batch_end_filter: str = ""
+    pub_start_filter: str = ""
+    pub_end_filter: str = ""
+
+    if dataset_scope == "Single Processed Parquet":
+        file_options = {p.name: p for p in all_parquet_files}
+        selected_name = ctrl_col1.selectbox(
+            "Select Processed Parquet Dataset",
+            options=list(file_options.keys()),
+        )
+        selected_path = file_options[selected_name]
+        run_key = ("single", str(selected_path), top_n, freq_code)
+    else:
+        include_standalone_in_combined = ctrl_col1.checkbox(
+            "Include standalone processed Parquet files alongside batch Parquets",
+            value=True,
+            key="phase2_include_standalone",
+        )
+        f_col1, f_col2, f_col3, f_col4 = st.columns(4)
+        batch_start_filter = f_col1.text_input("Batch Start (UTC, optional)", value="")
+        batch_end_filter = f_col2.text_input("Batch End (UTC, optional)", value="")
+        pub_start_filter = f_col3.text_input("Publication Start (optional)", value="")
+        pub_end_filter = f_col4.text_input("Publication End (optional)", value="")
+        run_key = (
+            "combined",
+            include_standalone_in_combined,
+            batch_start_filter.strip(),
+            batch_end_filter.strip(),
+            pub_start_filter.strip(),
+            pub_end_filter.strip(),
+            top_n,
+            freq_code,
+        )
+
     if st.button("Generate Analytical Summary", type="primary"):
-        with st.spinner(f"Analyzing `{selected_name}`..."):
-            df_processed = load_processed_parquet(selected_path)
+        with st.spinner("Computing exploratory analytics..."):
+            combine_info: dict[str, Any] | None = None
+            if dataset_scope == "Single Processed Parquet" and selected_path is not None:
+                df_processed = load_processed_parquet(selected_path)
+            else:
+                df_processed, combine_info = load_combined_batches(
+                    DATA_OUTPUT_DIR,
+                    include_standalone=include_standalone_in_combined,
+                    batch_start=batch_start_filter or None,
+                    batch_end=batch_end_filter or None,
+                    pub_start=pub_start_filter or None,
+                    pub_end=pub_end_filter or None,
+                    deduplicate=True,
+                )
             analysis = run_full_analysis(df_processed, top_n=top_n, freq=freq_code)
             st.session_state["phase2_analysis_key"] = run_key
             st.session_state["phase2_df"] = df_processed
+            st.session_state["phase2_combine_info"] = combine_info
             st.session_state["phase2_analysis"] = analysis
 
     analysis: dict[str, Any] | None = st.session_state.get("phase2_analysis")
     df_loaded: pd.DataFrame | None = st.session_state.get("phase2_df")
+    combine_info: dict[str, Any] | None = st.session_state.get("phase2_combine_info")
     if (
         analysis is None
         or df_loaded is None
@@ -278,55 +354,97 @@ def _render_phase2_analytics_tab() -> None:
         st.info("Click **Generate Analytical Summary** to explore the selected dataset.")
         return
 
+    if combine_info is not None:
+        st.caption(
+            f"Combined {combine_info['batches_loaded']} batch(es) | "
+            f"Raw combined rows: {combine_info['raw_combined_rows']:,} | "
+            f"Cross-batch duplicates removed: {combine_info['cross_batch_duplicates_removed']:,} | "
+            f"Unique records analyzed: {combine_info['final_rows']:,}"
+        )
+
     # 1. Dataset Overview (no tone or geographic statistics)
     overview = analysis["overview"]
     st.markdown("### 1. Dataset Overview")
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Total Records", f"{overview['total_records']:,}")
-    m2.metric("Unique Publishers", f"{overview['total_unique_sources']:,}")
-    m3.metric("Unique Themes", f"{overview['total_unique_themes']:,}")
-    m4.metric("Unique People", f"{overview['total_unique_people']:,}")
-    m5.metric("Unique Organizations", f"{overview['total_unique_organizations']:,}")
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("Total Unique Records", f"{overview['total_records']:,}")
+    m2.metric("Processed Batches", f"{overview['total_batches']:,}")
+    m3.metric("Unique Publishers", f"{overview['total_unique_sources']:,}")
+    m4.metric("Unique Themes", f"{overview['total_unique_themes']:,}")
+    m5.metric("Unique People", f"{overview['total_unique_people']:,}")
+    m6.metric("Unique Organizations", f"{overview['total_unique_organizations']:,}")
 
-    earliest = overview["earliest_date"]
-    latest = overview["latest_date"]
+    earliest_pub = overview["earliest_publication_date"]
+    latest_pub = overview["latest_publication_date"]
+    earliest_batch = overview["earliest_batch_date"]
+    latest_batch = overview["latest_batch_date"]
     st.caption(
         f"Schema: `{overview['schema_type']}` | "
-        f"Date coverage ({overview['date_column_used'] or 'none'}): "
-        f"{earliest if earliest is not None else 'N/A'} to {latest if latest is not None else 'N/A'} "
-        f"({overview['unique_timestamps_count']:,} distinct timestamp(s)) | "
-        f"Records with themes: {overview['records_with_themes']:,} | "
-        f"Records with people: {overview['records_with_persons']:,} | "
-        f"Records with organizations: {overview['records_with_organizations']:,} | "
-        f"Missing publisher: {overview['missing_source_records']:,}"
+        f"Batch coverage (UTC): {earliest_batch if earliest_batch is not None else 'N/A'} to "
+        f"{latest_batch if latest_batch is not None else 'N/A'} "
+        f"({overview['unique_batch_timestamps_count']:,} distinct batch timestamp(s)) | "
+        f"Publication coverage ({overview['date_column_used'] or 'none'}): "
+        f"{earliest_pub if earliest_pub is not None else 'N/A'} to "
+        f"{latest_pub if latest_pub is not None else 'N/A'} "
+        f"({overview['unique_timestamps_count']:,} distinct publication timestamp(s)) | "
+        f"Total unique entities: {overview['total_unique_entities']:,}"
     )
 
-    # 2. Temporal Analysis
+    # 2. Temporal Analysis (Publication-time + Batch-time)
     st.markdown("### 2. Temporal Analysis")
     time_res = analysis["time_trends"]
-    if time_res["is_single_timestamp_batch"]:
-        batch_row = time_res["batches"].iloc[0]
-        b1, b2, b3 = st.columns(3)
-        b1.metric("Batch Timestamp", str(batch_row["timestamp"]))
-        b2.metric("Batch Record Count", f"{int(batch_row['record_count']):,}")
-        b3.metric("Distinct Publishers in Batch", f"{int(batch_row['unique_sources']):,}")
-        st.info(time_res["note"])
-        st.dataframe(time_res["batches"], use_container_width=True, hide_index=True)
-    else:
-        freq_map = {"D": "daily", "W": "weekly", "M": "monthly"}
-        trend_df = time_res[freq_map.get(freq_code, "daily")]
-        if not trend_df.empty:
-            fig_time = px.bar(
-                trend_df,
-                x="period",
-                y="article_count",
-                title=f"Article Volume by Period ({freq_label})",
-                labels={"period": "Period", "article_count": "Records"},
-            )
-            st.plotly_chart(fig_time, use_container_width=True)
-            st.dataframe(trend_df, use_container_width=True, hide_index=True)
+    pub_tab, batch_tab = st.tabs(["Publication-Time Analysis", "Batch-Time Analysis"])
+
+    with pub_tab:
+        if time_res["is_single_timestamp_batch"]:
+            batch_row = time_res["batches"].iloc[0]
+            p1, p2, p3 = st.columns(3)
+            p1.metric("Publication Timestamp", str(batch_row["timestamp"]))
+            p2.metric("Record Count", f"{int(batch_row['record_count']):,}")
+            p3.metric("Distinct Publishers", f"{int(batch_row['unique_sources']):,}")
+            st.info(time_res["note"])
+            st.dataframe(time_res["batches"], use_container_width=True, hide_index=True)
         else:
-            st.warning(time_res["note"] or "No valid timestamps available for temporal analysis.")
+            freq_map = {"D": "daily", "W": "weekly", "M": "monthly"}
+            trend_df = time_res[freq_map.get(freq_code, "daily")]
+            if not trend_df.empty:
+                fig_time = px.bar(
+                    trend_df,
+                    x="period",
+                    y="article_count",
+                    title=f"Source Publication Volume ({freq_label})",
+                    labels={"period": "Publication Period", "article_count": "Records"},
+                )
+                st.plotly_chart(fig_time, use_container_width=True)
+                st.dataframe(trend_df, use_container_width=True, hide_index=True)
+            else:
+                st.warning(time_res["note"] or "No valid publication timestamps available.")
+
+    with batch_tab:
+        if time_res["is_single_batch_timestamp"]:
+            b_row = time_res["batch_timeline"].iloc[0]
+            bt1, bt2, bt3 = st.columns(3)
+            bt1.metric("GKG Batch ID", str(b_row["batch_id"]))
+            bt2.metric("Batch Timestamp (UTC)", str(b_row["batch_timestamp_utc"]))
+            bt3.metric("Batch Record Count", f"{int(b_row['record_count']):,}")
+            st.info(time_res["batch_note"])
+            st.dataframe(time_res["batch_timeline"], use_container_width=True, hide_index=True)
+        elif not time_res["batch_timeline"].empty:
+            if time_res["missing_batch_gaps_count"] > 0:
+                st.warning(
+                    f"Detected {time_res['missing_batch_gaps_count']} interval gap(s) > 15 minutes "
+                    "between consecutive GKG batches."
+                )
+            fig_batch = px.bar(
+                time_res["batch_timeline"],
+                x="batch_timestamp_utc",
+                y="record_count",
+                title="Records per GDELT 15-Minute Batch (UTC)",
+                labels={"batch_timestamp_utc": "Batch Timestamp (UTC)", "record_count": "Records"},
+            )
+            st.plotly_chart(fig_batch, use_container_width=True)
+            st.dataframe(time_res["batch_timeline"], use_container_width=True, hide_index=True)
+        else:
+            st.warning(time_res["batch_note"] or "No GKG batch timestamps available.")
 
     # 3. Theme Exploration
     st.markdown("### 3. Theme Exploration")
@@ -463,12 +581,120 @@ def _render_phase2_analytics_tab() -> None:
         st.dataframe(matching_ent_df, use_container_width=True, hide_index=True)
 
 
+def _render_phase3_batch_management_tab() -> None:
+    """Render Phase 3 Multi-Batch Inventory, Ingestion History, and Opt-in Downloader UI."""
+    st.subheader("Multi-Batch Ingestion, History & Downloader")
+    dirs = ensure_storage_dirs(DATA_OUTPUT_DIR)
+
+    # 1. Processed Batch Status & History
+    st.markdown("### 1. Processed Batches & Ingestion History")
+    batches_df = list_processed_batches(DATA_OUTPUT_DIR, include_standalone=True)
+    if batches_df.empty:
+        st.info("No processed batches or standalone Parquet datasets recorded yet.")
+    else:
+        display_cols = [
+            c
+            for c in (
+                "batch_id",
+                "batch_timestamp_utc",
+                "status",
+                "raw_record_count",
+                "processed_count",
+                "invalid_count",
+                "within_batch_duplicates",
+                "cross_batch_duplicates",
+                "etl_processed_at_utc",
+                "error",
+            )
+            if c in batches_df.columns
+        ]
+        st.dataframe(batches_df[display_cols], use_container_width=True, hide_index=True)
+
+    # 2. Raw Batch Processing Controls (manual click only)
+    st.markdown("### 2. Process Local Raw GKG Batches")
+    raw_batches = discover_raw_gkg_batches(dirs["raw"], downloaded_only=True)
+    st.caption(
+        f"Discovered {len(raw_batches)} raw GDELT batch archive(s) matching `<YYYYMMDDHHMMSS>.gkg.csv.zip` in `{dirs['raw']}`."
+    )
+    if raw_batches:
+        p_col1, p_col2 = st.columns(2)
+        retry_failed_opt = p_col1.checkbox("Retry previously failed batches", value=True)
+        force_reprocess_opt = p_col2.checkbox("Force reprocess already-completed batches", value=False)
+        if st.button("Process Discovered Raw Batches", type="primary"):
+            with st.spinner(f"Processing {len(raw_batches)} batch(es) with cross-batch deduplication..."):
+                summary = ingest_gkg_batches(
+                    raw_batches,
+                    output_directory=DATA_OUTPUT_DIR,
+                    force=force_reprocess_opt,
+                    retry_failed=retry_failed_opt,
+                )
+                st.session_state["phase3_batch_summary"] = summary
+
+    batch_summary = st.session_state.get("phase3_batch_summary")
+    if batch_summary is not None:
+        bs1, bs2, bs3, bs4, bs5 = st.columns(5)
+        bs1.metric("Processed", f"{batch_summary.processed_batches:,}")
+        bs2.metric("Skipped (Existing)", f"{batch_summary.skipped_batches:,}")
+        bs3.metric("Failed", f"{batch_summary.failed_batches:,}")
+        bs4.metric("Unique Records Written", f"{batch_summary.total_records_written:,}")
+        bs5.metric("Cross-Batch Duplicates", f"{batch_summary.total_cross_batch_duplicates:,}")
+
+    # 3. Processing & Download Reports Viewer
+    st.markdown("### 3. Processing & Download Reports")
+    report_files = sorted(dirs["reports"].glob("*_report.txt"), reverse=True)
+    download_reports = sorted(dirs["reports"].glob("download_*.json"), reverse=True)
+    if report_files or download_reports:
+        r_options = {p.name: p for p in (report_files + download_reports)}
+        chosen_rep = st.selectbox("Inspect Report File", options=list(r_options.keys()))
+        st.code(r_options[chosen_rep].read_text(encoding="utf-8"), language="text")
+    else:
+        st.caption("No processing or download reports found yet.")
+
+    # 4. Manual GDELT Manifest Downloader (never triggered automatically on startup)
+    st.markdown("### 4. Manual GDELT GKG 2.1 Downloader")
+    st.info(
+        "Downloads are strictly manual and never start automatically when the dashboard opens."
+    )
+    with st.expander("Configure & Run Manual Manifest Download"):
+        manifest_choice = st.selectbox(
+            "Manifest Source",
+            options=[
+                LASTUPDATE_URL,
+                MASTERFILELIST_URL,
+                str(Path("lastupdate.txt")),
+                str(dirs["raw"] / "masterfilelist.txt"),
+            ],
+        )
+        d_col1, d_col2, d_col3 = st.columns(3)
+        recent_n = d_col1.number_input("Recent N batches", min_value=1, max_value=100, value=1)
+        dl_start = d_col2.text_input("Start UTC (optional)", value="")
+        dl_end = d_col3.text_input("End UTC (optional)", value="")
+
+        if st.button("Download Selected GKG Batches"):
+            with st.spinner("Downloading & verifying GKG 2.1 batches..."):
+                try:
+                    dl_report = download_gkg_batches(
+                        manifest_source=manifest_choice,
+                        output_dir=DATA_OUTPUT_DIR,
+                        recent_n=int(recent_n),
+                        start_time=dl_start or None,
+                        end_time=dl_end or None,
+                    )
+                    st.success(
+                        f"Download complete: downloaded={dl_report.downloaded_count}, "
+                        f"skipped={dl_report.skipped_count}, failed={dl_report.failed_count}"
+                    )
+                    st.json(dl_report.to_dict())
+                except Exception as exc:
+                    st.error(f"Download failed: {exc}")
+
+
 def main() -> None:
     st.set_page_config(page_title="InsightGraph — News Data Analytics Platform", layout="wide")
 
     st.title("InsightGraph — News Data Analytics Platform")
     st.caption(
-        "Phase 1: Data Ingestion & ETL | Phase 2: Exploratory Data Analytics & NLP"
+        "Phase 1: Ingestion & ETL | Phase 2: Exploratory Analytics | Phase 3: Multi-Batch & Longitudinal History"
     )
 
     st.sidebar.header("Ingestion Settings")
@@ -482,13 +708,19 @@ def main() -> None:
     save_raw_copy = st.sidebar.checkbox("Preserve raw file in data/raw/", value=True)
     preview_rows = st.sidebar.slider("Preview rows", min_value=5, max_value=100, value=20)
 
-    tab_etl, tab_analytics = st.tabs(
-        ["Phase 1: Ingestion & ETL", "Phase 2: Exploratory Analytics & NLP"]
+    tab_etl, tab_analytics, tab_batches = st.tabs(
+        [
+            "Phase 1: Ingestion & ETL",
+            "Phase 2: Exploratory Analytics & NLP",
+            "Phase 3: Multi-Batch Ingestion & History",
+        ]
     )
     with tab_etl:
         _render_phase1_ingestion_tab(dataset_format, save_raw_copy, preview_rows)
     with tab_analytics:
         _render_phase2_analytics_tab()
+    with tab_batches:
+        _render_phase3_batch_management_tab()
 
 
 if __name__ == "__main__":

@@ -159,7 +159,9 @@ def test_time_aggregations_single_batch_detection_and_date_filtering() -> None:
     assert single_cov["unique_timestamps_count"] == 1
     assert len(single_cov["batches"]) == 1
     assert single_cov["batches"].loc[0, "record_count"] == 2
-    assert "single 15-minute collection batch" in single_cov["note"].lower()
+    assert "single source publication timestamp" in single_cov["note"].lower()
+    assert single_cov["is_single_batch_timestamp"] is True
+    assert "single 15-minute gdelt batch" in single_cov["batch_note"].lower()
 
 
 def test_record_filtering_by_theme_publisher_and_entity() -> None:
@@ -281,10 +283,10 @@ def test_streamlit_app_tabs_and_removed_sections() -> None:
 
     at = AppTest.from_file("app.py").run(timeout=45)
     assert not at.exception
-    assert [t.label for t in at.tabs] == [
-        "Phase 1: Ingestion & ETL",
-        "Phase 2: Exploratory Analytics & NLP",
-    ]
+    tab_labels = [t.label for t in at.tabs]
+    assert "Phase 1: Ingestion & ETL" in tab_labels
+    assert "Phase 2: Exploratory Analytics & NLP" in tab_labels
+    assert "Phase 3: Multi-Batch Ingestion & History" in tab_labels
 
     if not list_processed_datasets(Path("data/processed")):
         return
