@@ -1,0 +1,3 @@
+80405 cb00695d759b3c9069470a702efb3f5c http://data.gdeltproject.org/gdeltv2/20261210174500.export.CSV.zip
+132384 47343d109df5f78789bd8283647d3050 http://data.gdeltproject.org/gdeltv2/20261210174500.mentions.CSV.zip
+6783037 cf8738922b189809ca0673532e7362d3 http://data.gdeltproject.org/gdeltv2/20261210174500.gkg.csv.zip
