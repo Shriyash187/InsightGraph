@@ -193,8 +193,15 @@ def _decode_bytes(raw_bytes: bytes) -> tuple[str, str]:
     )
 
 
+def _ensure_csv_field_size_limit(min_limit: int = 16 * 1024 * 1024) -> None:
+    """Raise Python's csv field size limit so large GKG Extras/GCAM fields parse safely."""
+    if csv.field_size_limit() < min_limit:
+        csv.field_size_limit(min_limit)
+
+
 def _load_csv(text: str) -> tuple[pd.DataFrame, list[dict[str, Any]], list[str]]:
     """Parse CSV text using csv.reader while recording malformed rows gracefully."""
+    _ensure_csv_field_size_limit()
     malformed_records: list[dict[str, Any]] = []
     warnings: list[str] = []
 
@@ -407,6 +414,7 @@ def _is_gkg_21_candidate(
 
 def _load_gkg_21(text: str) -> tuple[pd.DataFrame, list[dict[str, Any]], list[str]]:
     """Parse tab-separated GDELT GKG 2.1 data with or without header rows."""
+    _ensure_csv_field_size_limit()
     malformed_records: list[dict[str, Any]] = []
     warnings: list[str] = []
     expected_cols = len(GKG_21_COLUMNS)

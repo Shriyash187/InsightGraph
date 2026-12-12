@@ -1,13 +1,11 @@
-"""Comprehensive Phase 3 tests: downloader, timestamps, batch ETL, Parquet store, and longitudinal analytics."""
+"""Multi-batch GKG 2.1 ingestion, timestamp semantics, Parquet store, analytics, and upload UI tests."""
 
 from __future__ import annotations
 
-import hashlib
 import io
-import json
-import urllib.error
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -30,12 +28,6 @@ from modules.gkg import (
     GKG_21_COLUMNS,
     extract_gkg_batch_timestamp,
     parse_gkg_dataframe,
-)
-from modules.gkg_downloader import (
-    download_gkg_batches,
-    fetch_manifest_entries,
-    parse_manifest_lines,
-    select_manifest_batches,
 )
 from modules.storage import (
     ensure_storage_dirs,
@@ -124,107 +116,7 @@ def test_three_timestamps_distinct_semantics_and_values() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Downloader Tests (Mocked HTTP, No Live Network)
-# ---------------------------------------------------------------------------
-
-
-def test_downloader_manifest_parsing_selection_retries_checksum_and_skip(tmp_path: Path) -> None:
-    payload_1 = _make_gkg_zip_bytes("20261210173000", [_make_gkg_row(GKGRECORDID="20261210173000-1")])
-    payload_2 = _make_gkg_zip_bytes("20261210174500", [_make_gkg_row(GKGRECORDID="20261210174500-1")])
-    md5_1 = hashlib.md5(payload_1).hexdigest()
-    md5_2 = hashlib.md5(payload_2).hexdigest()
-
-    url_1 = "http://data.gdeltproject.org/gdeltv2/20261210173000.gkg.csv.zip"
-    url_2 = "http://data.gdeltproject.org/gdeltv2/20261210174500.gkg.csv.zip"
-    url_3 = "http://data.gdeltproject.org/gdeltv2/20261210180000.gkg.csv.zip"
-
-    manifest_text = "\n".join(
-        [
-            "80405 cb00695d759b3c9069470a702efb3f5c http://data.gdeltproject.org/gdeltv2/20261210173000.export.CSV.zip",
-            "132384 47343d109df5f78789bd8283647d3050 http://data.gdeltproject.org/gdeltv2/20261210173000.mentions.CSV.zip",
-            f"{len(payload_1)} {md5_1} {url_1}",
-            "malformed line with two cols",
-            f"{len(payload_2)} {md5_2} {url_2}",
-            f"999 {'a' * 32} {url_3}",  # will simulate 404/failure
-        ]
-    )
-
-    entries, bad_lines = parse_manifest_lines(manifest_text.splitlines(), gkg_only=True)
-    assert bad_lines == 1
-    assert [e.batch_id for e in entries] == ["20261210173000", "20261210174500", "20261210180000"]
-    assert all(e.url.endswith(".gkg.csv.zip") for e in entries)
-
-    # Selection by time range & recent_n
-    ranged = select_manifest_batches(
-        entries, start_time="2026-12-10T17:30:00Z", end_time="2026-12-10T17:45:00Z"
-    )
-    assert [e.batch_id for e in ranged] == ["20261210173000", "20261210174500"]
-    assert [e.batch_id for e in select_manifest_batches(entries, recent_n=1)] == ["20261210180000"]
-
-    # Empty selection when no entries match range
-    assert select_manifest_batches(entries, start_time="2027-01-01") == []
-
-    # Mock HTTP: url_1 fails once then succeeds; url_2 has bad checksum once then succeeds; url_3 always 404
-    calls: dict[str, int] = {}
-    manifest_url = "https://data.gdeltproject.org/gdeltv2/masterfilelist.txt"
-
-    def mock_http(url: str, timeout: float) -> bytes:
-        calls[url] = calls.get(url, 0) + 1
-        if url == manifest_url:
-            return manifest_text.encode("utf-8")
-        if url == url_1:
-            if calls[url] == 1:
-                raise urllib.error.URLError("transient network timeout")
-            return payload_1
-        if url == url_2:
-            if calls[url] == 1:
-                return b"corrupted-wrong-size-and-md5"
-            return payload_2
-        raise urllib.error.HTTPError(url, 404, "Not Found", None, None)  # type: ignore[arg-type]
-
-    out_dir = tmp_path / "data"
-    rep1 = download_gkg_batches(
-        manifest_source=manifest_url,
-        output_dir=out_dir,
-        max_retries=2,
-        backoff_seconds=0.0,
-        http_get=mock_http,
-    )
-
-    assert rep1.requested_count == 3
-    assert rep1.downloaded_count == 2
-    assert rep1.skipped_count == 0
-    assert rep1.failed_count == 1
-    assert rep1.report_path is not None and rep1.report_path.exists()
-    assert (out_dir / "raw" / "20261210173000.gkg.csv.zip").exists()
-    assert (out_dir / "raw" / "20261210174500.gkg.csv.zip").exists()
-    assert not list((out_dir / "raw").glob("*.part"))
-
-    # Second run skips already-downloaded valid files without calling fetcher for url_1 / url_2
-    calls_before = dict(calls)
-    rep2 = download_gkg_batches(
-        manifest_source=manifest_url,
-        output_dir=out_dir,
-        recent_n=3,
-        max_retries=1,
-        backoff_seconds=0.0,
-        http_get=mock_http,
-    )
-    assert rep2.skipped_count == 2
-    assert rep2.downloaded_count == 0
-    assert rep2.failed_count == 1
-    assert calls[url_1] == calls_before[url_1]
-    assert calls[url_2] == calls_before[url_2]
-
-    # Local manifest file loading works too
-    local_manifest = tmp_path / "local_lastupdate.txt"
-    local_manifest.write_text(f"{len(payload_1)} {md5_1} {url_1}\n", encoding="utf-8")
-    local_entries, _ = fetch_manifest_entries(local_manifest)
-    assert len(local_entries) == 1 and local_entries[0].batch_id == "20261210173000"
-
-
-# ---------------------------------------------------------------------------
-# 3. Batch Processing, Idempotency, Recovery, Cross-Batch Dedup & Parquet Store
+# 2. Batch Processing, Idempotency, Recovery, Cross-Batch Dedup & Parquet Store
 # ---------------------------------------------------------------------------
 
 
@@ -466,14 +358,334 @@ def test_longitudinal_analytics_across_multiple_batches(tmp_path: Path) -> None:
     assert empty_cov["daily"].empty
 
 
-def test_phase3_streamlit_tab_present_and_no_autodownload() -> None:
+def test_streamlit_unified_tabs_no_downloader_no_network_on_startup() -> None:
     from streamlit.testing.v1 import AppTest
 
-    at = AppTest.from_file("app.py").run(timeout=45)
-    assert not at.exception
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        at = AppTest.from_file("app.py").run(timeout=45)
+        assert not at.exception
+        assert mock_urlopen.call_count == 0
     tab_labels = [t.label for t in at.tabs]
-    assert "Phase 1: Ingestion & ETL" in tab_labels
-    assert "Phase 2: Exploratory Analytics & NLP" in tab_labels
-    assert "Phase 3: Multi-Batch Ingestion & History" in tab_labels
-    # Opening dashboard must never auto-download files
-    assert not any("Download complete" in s.value for s in at.success)
+    assert tab_labels == ["Upload & Process", "Analytics Dashboard", "Data History"]
+    assert not any("Download Selected GKG Batches" in b.label for b in at.button)
+    assert not any(s.label == "Manifest Source" for s in at.selectbox)
+
+
+def test_loader_handles_oversized_gkg_extras_field(tmp_path: Path) -> None:
+    """Real GKG 2.1 rows can have >131KB Extras fields; loader must raise csv limit safely."""
+    from modules.loader import load_dataset
+
+    huge_extras = "A" * 420_000
+    row = _make_gkg_row(**{"GKGRECORDID": "20261211143000-1", "V2.1DATE": "20261211143000", "Extras": huge_extras})
+    zip_path = tmp_path / "20261211143000.gkg.csv.zip"
+    zip_path.write_bytes(_make_gkg_zip_bytes("20261211143000", [row]))
+
+    loaded = load_dataset(zip_path)
+    assert loaded.file_format == "gkg_2_1"
+    assert len(loaded.df) == 1
+    assert len(str(loaded.df["Extras"].iloc[0])) == 420_000
+
+
+def test_streamlit_upload_single_and_multiple_gkg_zips_idempotent_and_analytics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uploading 1 GKG ZIP, then multiple GKG ZIPs with overlap/repeat, handles idempotency and feeds Analytics Dashboard."""
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("INSIGHTGRAPH_DATA_DIR", str(tmp_path))
+
+    b1 = "20261211140000"
+    b2 = "20261211141500"
+    zip1_bytes = _make_gkg_zip_bytes(b1, [_make_gkg_row(**{"GKGRECORDID": f"{b1}-1", "V2.1DATE": b1})])
+    zip2_bytes = _make_gkg_zip_bytes(b2, [_make_gkg_row(**{"GKGRECORDID": f"{b2}-1", "V2.1DATE": b2})])
+
+    # 1. Upload single GKG ZIP and process
+    at = AppTest.from_file("app.py", default_timeout=45).run()
+    assert not at.exception
+    at.file_uploader[0].upload(f"{b1}.gkg.csv.zip", zip1_bytes, "application/zip").run()
+    assert not at.exception
+    [b for b in at.button if b.label == "Process Uploaded Data"][0].click().run()
+    assert not at.exception
+    assert (tmp_path / "processed" / "batches" / f"gkg_{b1}.parquet").exists()
+
+    # 2. Upload multiple GKG ZIPs (b1 again + new b2) -> b1 skipped idempotently, b2 processed cleanly
+    at_multi = AppTest.from_file("app.py", default_timeout=45).run()
+    at_multi.file_uploader[0].upload(f"{b1}.gkg.csv.zip", zip1_bytes, "application/zip")
+    at_multi.file_uploader[0].upload(f"{b2}.gkg.csv.zip", zip2_bytes, "application/zip")
+    at_multi.run()
+    assert not at_multi.exception
+    [b for b in at_multi.button if b.label == "Process Uploaded Data"][0].click().run()
+    assert not at_multi.exception
+    metrics_after_multi = {m.label: m.value for m in at_multi.metric}
+    assert metrics_after_multi["Processed"] == "1"
+    assert metrics_after_multi["Skipped (Existing)"] == "1"
+    assert (tmp_path / "processed" / "batches" / f"gkg_{b2}.parquet").exists()
+
+    # 3. Analytics Dashboard reads the combined 2-batch historical dataset
+    [b for b in at_multi.button if b.label == "Generate Analytical Summary"][0].click().run()
+    assert not at_multi.exception
+    ov_metrics = {m.label: m.value for m in at_multi.metric}
+    assert ov_metrics["Total Unique Records"] == "2"
+    assert ov_metrics["Processed Batches"] == "2"
+
+
+def test_streamlit_output_download_buttons_functional_and_missing_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Parquet, TXT/JSON reports, and Rejected CSV download buttons carry exact current-run payloads and handle missing outputs."""
+    import json
+    import pyarrow.parquet as pq
+    from streamlit.delta_generator import DeltaGenerator
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("INSIGHTGRAPH_DATA_DIR", str(tmp_path))
+
+    captured: list[dict[str, object]] = []
+    orig_download_button = DeltaGenerator.download_button
+
+    def spy_download_button(self, label, data, file_name=None, mime=None, **kwargs):
+        captured.append(
+            {
+                "label": label,
+                "data": data if isinstance(data, bytes) else str(data).encode("utf-8"),
+                "file_name": file_name,
+                "mime": mime,
+            }
+        )
+        return orig_download_button(self, label=label, data=data, file_name=file_name, mime=mime, **kwargs)
+
+    monkeypatch.setattr(DeltaGenerator, "download_button", spy_download_button)
+
+    # 1. Single GKG ZIP with within-batch duplicate -> expects all 4 downloads (Parquet, TXT, JSON, Rejected CSV)
+    bid = "20261211140000"
+    row_dup = _make_gkg_row(**{"GKGRECORDID": f"{bid}-1", "V2.1DATE": bid})
+    dup_zip = _make_gkg_zip_bytes(bid, [row_dup, row_dup])
+
+    at = AppTest.from_file("app.py", default_timeout=45).run()
+    at.file_uploader[0].upload(f"{bid}.gkg.csv.zip", dup_zip, "application/zip").run()
+    captured.clear()
+    [b for b in at.button if b.label == "Process Uploaded Data"][0].click().run()
+    assert not at.exception
+
+    dl_widgets = at.get("download_button")
+    labels = [w.proto.label for w in dl_widgets]
+    assert labels == [
+        "Download Processed Parquet",
+        "Download ETL Report (.txt)",
+        "Download ETL Report (.json)",
+        "Download Rejected Records (.csv)",
+    ]
+
+    by_label = {item["label"]: item for item in captured}
+    pq_bytes = by_label["Download Processed Parquet"]["data"]
+    assert pq.read_table(io.BytesIO(pq_bytes)).num_rows == 1
+    assert by_label["Download Processed Parquet"]["file_name"] == f"gkg_{bid}.parquet"
+
+    txt_text = by_label["Download ETL Report (.txt)"]["data"].decode("utf-8")
+    assert bid in txt_text
+
+    json_payload = json.loads(by_label["Download ETL Report (.json)"]["data"].decode("utf-8"))
+    assert json_payload["batch_id"] == bid
+    assert json_payload["processed_count"] == 1
+    assert json_payload["within_batch_duplicates"] == 1
+
+    rej_df = pd.read_csv(io.BytesIO(by_label["Download Rejected Records (.csv)"]["data"]))
+    assert len(rej_df) == 1
+    assert rej_df["GKGRECORDID"].iloc[0] == f"{bid}-1"
+
+    # Missing output file handling: remove rejected CSV on disk & rerun without error -> rejected button disappears cleanly
+    rej_files = list((tmp_path / "rejected").glob("*.csv"))
+    assert len(rej_files) == 1
+    rej_files[0].unlink()
+    captured.clear()
+    at.run()
+    assert not at.exception
+    assert [w.proto.label for w in at.get("download_button")] == [
+        "Download Processed Parquet",
+        "Download ETL Report (.txt)",
+        "Download ETL Report (.json)",
+    ]
+
+    # 2. Single generic CSV with NO rejected rows -> renders Parquet, TXT, JSON only (no Rejected CSV button)
+    csv_bytes = (
+        "title,content,source,published_at\n"
+        "Clean Story,Substantial clean news article text here.,example.com,2026-12-11T10:00:00Z\n"
+    ).encode("utf-8")
+    at_csv = AppTest.from_file("app.py", default_timeout=45).run()
+    at_csv.file_uploader[0].upload("clean_news.csv", csv_bytes, "text/csv").run()
+    captured.clear()
+    [b for b in at_csv.button if b.label == "Process Uploaded Data"][0].click().run()
+    assert not at_csv.exception
+    csv_labels = [w.proto.label for w in at_csv.get("download_button")]
+    assert csv_labels == [
+        "Download Processed Parquet",
+        "Download ETL Report (.txt)",
+        "Download ETL Report (.json)",
+    ]
+    csv_by_label = {item["label"]: item for item in captured}
+    generic_json = json.loads(csv_by_label["Download ETL Report (.json)"]["data"].decode("utf-8"))
+    assert generic_json["schema_type"] == "generic"
+    assert generic_json["processed_count"] == 1
+    assert pq.read_table(io.BytesIO(csv_by_label["Download Processed Parquet"]["data"])).num_rows == 1
+
+    # 3. Multiple GKG ZIP uploads -> per-file downloads rendered cleanly without duplicate widget keys
+    b2 = "20261211141500"
+    b3 = "20261211143000"
+    z2 = _make_gkg_zip_bytes(b2, [_make_gkg_row(**{"GKGRECORDID": f"{b2}-1", "V2.1DATE": b2})])
+    z3 = _make_gkg_zip_bytes(b3, [_make_gkg_row(**{"GKGRECORDID": f"{b3}-1", "V2.1DATE": b3})])
+    at_m = AppTest.from_file("app.py", default_timeout=45).run()
+    at_m.file_uploader[0].upload(f"{b2}.gkg.csv.zip", z2, "application/zip")
+    at_m.file_uploader[0].upload(f"{b3}.gkg.csv.zip", z3, "application/zip")
+    at_m.run()
+    captured.clear()
+    [b for b in at_m.button if b.label == "Process Uploaded Data"][0].click().run()
+    assert not at_m.exception
+    multi_labels = [w.proto.label for w in at_m.get("download_button")]
+    assert multi_labels.count("Download Processed Parquet") == 2
+    assert multi_labels.count("Download ETL Report (.txt)") == 2
+    assert multi_labels.count("Download ETL Report (.json)") == 2
+    assert {item["file_name"] for item in captured if item["label"] == "Download Processed Parquet"} == {
+        f"gkg_{b2}.parquet",
+        f"gkg_{b3}.parquet",
+    }
+
+
+def test_streamlit_hides_duplicate_clock_when_v21date_matches_batch_and_withholds_single_day_chart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """App avoids duplicate clock tabs when V2.1DATE == GKGRECORDID[:14] and guards single-day charts when they differ."""
+    from streamlit.testing.v1 import AppTest
+
+    # Case A: V2.1DATE == batch_id on 100% of records (standard live Web feed behavior)
+    dir_same = tmp_path / "same_ts"
+    for batch_id in ("20261211140000", "20261211141500"):
+        row = _make_gkg_row(**{"GKGRECORDID": f"{batch_id}-1", "V2.1DATE": batch_id})
+        raw_zip = dir_same / "raw" / f"{batch_id}.gkg.csv.zip"
+        raw_zip.parent.mkdir(parents=True, exist_ok=True)
+        raw_zip.write_bytes(_make_gkg_zip_bytes(batch_id, [row]))
+        assert ingest_gkg_batch(raw_zip, output_directory=dir_same).status == "success"
+
+    monkeypatch.setenv("INSIGHTGRAPH_DATA_DIR", str(dir_same))
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        at = AppTest.from_file("app.py", default_timeout=45).run()
+        assert not at.exception
+        assert mock_urlopen.call_count == 0
+        scope_radio = [r for r in at.radio if r.label == "Dataset Scope"][0]
+        scope_radio.set_value("Combined Historical Dataset").run()
+        [b for b in at.button if b.label == "Generate Analytical Summary"][0].click().run()
+        assert not at.exception
+        assert mock_urlopen.call_count == 0
+        assert any("matches the GKG batch timestamp" in i.value for i in at.info)
+        tab_labels = [t.label for t in at.tabs]
+        assert "GDELT Document/Update Timestamp (V2.1DATE)" not in tab_labels
+
+    # Case B: V2.1DATE differs from batch_id across sub-day records within 1 day
+    dir_diff = tmp_path / "diff_ts"
+    for batch_id, v21_date in (("20261211140000", "20261211090000"), ("20261211141500", "20261211103000")):
+        row = _make_gkg_row(**{"GKGRECORDID": f"{batch_id}-1", "V2.1DATE": v21_date})
+        raw_zip = dir_diff / "raw" / f"{batch_id}.gkg.csv.zip"
+        raw_zip.parent.mkdir(parents=True, exist_ok=True)
+        raw_zip.write_bytes(_make_gkg_zip_bytes(batch_id, [row]))
+        assert ingest_gkg_batch(raw_zip, output_directory=dir_diff).status == "success"
+
+    monkeypatch.setenv("INSIGHTGRAPH_DATA_DIR", str(dir_diff))
+    at_diff = AppTest.from_file("app.py", default_timeout=45).run()
+    [r for r in at_diff.radio if r.label == "Dataset Scope"][0].set_value("Combined Historical Dataset").run()
+    [b for b in at_diff.button if b.label == "Generate Analytical Summary"][0].click().run()
+    assert not at_diff.exception
+    diff_tab_labels = [t.label for t in at_diff.tabs]
+    assert "GDELT Document/Update Timestamp (V2.1DATE)" in diff_tab_labels
+    assert "Batch-Time Analysis (UTC)" in diff_tab_labels
+    assert any("fall within a single Daily (D) bucket" in i.value for i in at_diff.info)
+
+
+def test_v21date_batch_equality_diagnostics_mixed_and_missing() -> None:
+    """Diagnostics report exact equality percentages safely across 0%, partial, 100%, and NaT/0."""
+    # Partial: 1 matches, 1 differs, 1 missing V2.1DATE ("0")
+    raw_df = pd.DataFrame(
+        {
+            "GKGRECORDID": ["20261211140000-1", "20261211141500-2", "20261211143000-3", "BAD_ID"],
+            "V2.1DATE": ["20261211140000", "20261210080000", "0", "20261211143000"],
+            "SourceCollectionIdentifier": ["1", "1", "2", "1"],
+            "SourceCommonName": ["a.com", "b.com", "c.org", "d.com"],
+            "DocumentIdentifier": ["https://a.com/1", "https://b.com/2", "10.1000/xyz", "https://d.com/4"],
+            "Themes": ["", "", "", ""],
+            "V2Themes": ["", "", "", ""],
+            "Persons": ["", "", "", ""],
+            "V2Persons": ["", "", "", ""],
+            "Organizations": ["", "", "", ""],
+            "V2Organizations": ["", "", "", ""],
+            "Locations": ["", "", "", ""],
+            "V2Locations": ["", "", "", ""],
+            "Counts": ["", "", "", ""],
+            "V2Counts": ["", "", "", ""],
+            "V2Tone": ["0,0,0,0,0,0,10"] * 4,
+            "Dates": ["", "", "", ""],
+            "GCAM": ["", "", "", ""],
+            "SharingImage": ["", "", "", ""],
+            "RelatedImages": ["", "", "", ""],
+            "SocialImageEmbeds": ["", "", "", ""],
+            "SocialVideoEmbeds": ["", "", "", ""],
+            "Quotations": ["", "", "", ""],
+            "AllNames": ["", "", "", ""],
+            "Amounts": ["", "", "", ""],
+            "TranslationInfo": ["", "", "", ""],
+            "Extras": ["", "", "", ""],
+        }
+    )
+    parsed, _, _ = parse_gkg_dataframe(raw_df)
+    ov = compute_dataset_overview(parsed)
+    cov = analyze_coverage_over_time(parsed)
+    # Row 0 (matches), Row 1 (differs) are the only 2 comparable rows; Row 2 has V2.1DATE=0 (NaT), Row 3 has BAD_ID (NaT batch_ts)
+    assert ov["v21date_batch_comparable_records"] == 2
+    assert ov["v21date_equals_batch_records"] == 1
+    assert ov["v21date_equals_batch_pct"] == pytest.approx(50.0)
+    assert ov["v21date_matches_batch_all"] is False
+    assert cov["v21date_equals_batch_pct"] == pytest.approx(50.0)
+    assert cov["v21date_matches_batch_all"] is False
+
+
+def test_storage_columns_projection_with_pub_filter_and_standalone_batch_bound(tmp_path: Path) -> None:
+    """pub_start/pub_end filters accurately even when omitted from `columns`, and standalone NaT batch rows are dropped under batch bounds."""
+    out_dir = tmp_path / "data"
+    dirs = ensure_storage_dirs(out_dir)
+
+    b1 = _make_gkg_row(**{"GKGRECORDID": "20261210140000-1", "V2.1DATE": "20261210140000"})
+    b2 = _make_gkg_row(**{"GKGRECORDID": "20261211140000-1", "V2.1DATE": "20261211140000"})
+    for bid, row in (("20261210140000", b1), ("20261211140000", b2)):
+        zp = dirs["raw"] / f"{bid}.gkg.csv.zip"
+        zp.write_bytes(_make_gkg_zip_bytes(bid, [row]))
+        assert ingest_gkg_batch(zp, output_directory=out_dir).status == "success"
+
+    # Write a standalone Parquet containing one row without a valid GKGRECORDID batch timestamp (NaT)
+    standalone_df = pd.DataFrame(
+        {
+            "GKGRECORDID": ["INVALID_STANDALONE_ID"],
+            "SourceCommonName": ["standalone.example"],
+            "gkg_publication_date": [pd.Timestamp("2026-12-11 12:00:00")],
+            "gkg_date": [pd.Timestamp("2026-12-11 12:00:00")],
+        }
+    )
+    standalone_df.to_parquet(dirs["processed"] / "standalone.parquet", index=False)
+
+    # 1. Passing `columns` omitting gkg_publication_date must still honor `pub_start`/`pub_end`
+    filtered_cols, _ = load_combined_batches(
+        out_dir,
+        pub_start="2026-12-11T00:00:00Z",
+        pub_end="2026-12-11T23:59:59Z",
+        columns=["GKGRECORDID", "SourceCommonName"],
+    )
+    assert list(filtered_cols["GKGRECORDID"]) == ["20261211140000-1"]
+    assert "gkg_publication_date" not in filtered_cols.columns
+
+    # 2. Including standalone with batch_start/batch_end excludes rows with NaT gkg_batch_timestamp_utc
+    bounded, _ = load_combined_batches(
+        out_dir,
+        include_standalone=True,
+        batch_start="2026-12-11",
+        batch_end="2026-12-11",
+    )
+    assert list(bounded["GKGRECORDID"]) == ["20261211140000-1"]
+
+
+

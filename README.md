@@ -1,46 +1,49 @@
 # InsightGraph — News Data Analytics Platform
 
-InsightGraph is a modular news intelligence and analytics platform designed to ingest heterogeneous news datasets, validate and standardize article records into a unified Parquet-backed schema, and power downstream NLP and entity–relationship graph analytics.
+InsightGraph is an integrated news data analytics platform built around a straightforward local workflow:
 
-> **Current Milestones: Phase 1 (ETL Foundation), Phase 2 (Focused Exploratory Analytics) & Phase 3 (Multi-Batch Ingestion & Longitudinal History)**
-> Phase 1 establishes UI-independent data ingestion, schema mapping, validation, cleaning, transformation, ETL orchestration, Parquet storage, and testing. Phase 2 provides focused exploratory analytics and record inspection across five analytical sections. Phase 3 adds official manifest-based GDELT downloading, batch/publication/ETL timestamp separation, incremental cross-batch `GKGRECORDID` deduplication, atomic JSON batch metadata, and longitudinal multi-batch analytics over Parquet.
+**Upload Data → Process Data → Explore Insights**
+
+Upload single or multiple GDELT GKG 2.1 batch archives (or CSV/JSON/JSONL news datasets), validate and transform records into deduplicated Apache Parquet storage, and explore historical trends, themes, publishers, and entities in an interactive Streamlit dashboard—all without external databases or automatic network downloads.
 
 ---
 
-## Phase 1 Architecture
+## Architecture
 
 ```text
-Input File (GDELT GKG 2.1 .tsv/.gkg/.csv/.zip/.gz  OR  Generic .csv/.json/.jsonl)
+Uploaded Input (GDELT GKG 2.1 .zip/.gz/.tsv/.gkg  OR  Generic .csv/.json/.jsonl)
         │
         ▼
 [1. Extract]     modules/loader.py (+ modules/gkg.py)
                  - GKG 2.1 tab-separated 27-field & .zip/.gz decompression support
-                 - Case-insensitive format detection & encoding fallback
-                 - Malformed record capture, empty-file checks, no 50-row limit
+                 - Case-insensitive format detection, encoding fallback & large-field handling
+                 - Malformed record capture & empty-file checks
         │
         ▼
 [2. Schema]      modules/schema.py
-                 - Dedicated 27-field GKG 2.1 schema (preserves GKGRECORDID & all source fields)
+                 - Dedicated 27-field GKG 2.1 schema (preserves GKGRECORDID & all raw fields)
                  - Generic alias mapping & usable-text check for CSV/JSON/JSONL
         │
         ▼
 [3. Validate]    modules/validation.py + modules/gkg.py
                  - Valid vs. Unusual-but-valid (flagged, retained) vs. Invalid classification
-                 - Duplicate detection (by GKGRECORDID for GKG; by text for generic)
-                 - Record-level rejection split & readable Dataset Validation Report
+                 - Duplicate detection (by GKGRECORDID for GKG; by text for generic datasets)
+                 - Record-level rejection split & structured validation reports
         │
         ▼
 [4. Transform]   modules/cleaning.py + modules/transformation.py + modules/gkg.py
                  - GKG multi-value parsing (V2Themes, V2Locations, V2Persons, V2Organizations, etc.)
-                 - UTC source timestamps (gkg_date_utc) distinct from etl_processed_at_utc
-                 - V2Tone numeric parsing; SHA-256 article_id only for generic datasets
+                 - Distinct GKG batch timestamp (UTC), GDELT V2.1DATE (naive), & ETL UTC timestamps
+                 - V2Tone numeric parsing; SHA-256 article_id generation for generic datasets
         │
         ▼
-[5. Load]        modules/storage.py + modules/etl.py + modules/logging_config.py
-                 - data/raw/        (original file backup, including compressed GKG)
-                 - data/processed/  (PyArrow Parquet output)
-                 - data/rejected/   (rejected & duplicate CSV records)
-                 - data/reports/    (JSON + TXT ETL reports and etl.log)
+[5. Store &      modules/storage.py + modules/etl.py + modules/analysis.py
+    Analyze]     - data/raw/                (preserved uploaded input files)
+                 - data/processed/batches/  (per-batch Parquet with incremental GKGRECORDID dedup)
+                 - data/processed/          (standalone generic/single-file Parquets)
+                 - data/metadata/           (JSON batch_registry.json)
+                 - data/rejected/           (rejected & duplicate CSV records)
+                 - data/reports/            (JSON + TXT ETL reports and etl.log)
 ```
 
 ---
@@ -50,47 +53,43 @@ Input File (GDELT GKG 2.1 .tsv/.gkg/.csv/.zip/.gz  OR  Generic .csv/.json/.jsonl
 ```text
 InsightGraph/
 │
-├── app.py                     # Streamlit Phase 1 ETL, Phase 2 Analytics & Phase 3 Batch UI
+├── app.py                     # Unified Streamlit app (Upload & Process, Analytics Dashboard, Data History)
 ├── modules/
 │   ├── __init__.py
-│   ├── gkg.py                 # GDELT GKG 2.1 schema, batch/pub timestamps & parsers
-│   ├── gkg_downloader.py      # Official GDELT manifest parser & MD5-verified downloader
+│   ├── gkg.py                 # GDELT GKG 2.1 schema, timestamp extraction & multi-value parsers
 │   ├── loader.py              # GKG 2.1 (.zip/.gz/.tsv), CSV, JSON, and JSONL ingestion
-│   ├── schema.py              # Dedicated GKG 2.1 & generic schema detection
+│   ├── schema.py              # GKG 2.1 & generic schema detection
 │   ├── validation.py          # Data quality checks, outlier flagging & validation reports
 │   ├── cleaning.py            # Text, date, category, source, URL, country cleaners
-│   ├── transformation.py      # Deduplication, dtype enforcement, GKG/generic transforms
-│   ├── storage.py             # Raw, batch/combined Parquet, registry, rejected & reports
-│   ├── etl.py                 # Single-file run_etl() & batch-aware ingest_gkg_batches()
-│   ├── analysis.py            # Phase 2/3 longitudinal analytics & record-lookup module
+│   ├── transformation.py      # Deduplication, dtype enforcement & GKG/generic transforms
+│   ├── storage.py             # Parquet storage, batch registry, combined queries & reports
+│   ├── etl.py                 # Single-file run_etl() & batch-aware ingest_gkg_batch/batches()
+│   ├── analysis.py            # Historical & single-dataset analytics and record filtering
 │   └── logging_config.py      # Structured logging configuration
 │
 ├── data/
-│   ├── raw/                   # Preserved original input files & downloaded GKG .zip batches
+│   ├── raw/                   # Preserved original uploaded files
 │   ├── processed/
 │   │   ├── batches/           # Per-batch processed Parquet files (gkg_<batch_id>.parquet)
 │   │   └── *.parquet          # Standalone processed Parquet datasets
-│   ├── metadata/              # Lightweight JSON batch registry (batch_registry.json)
+│   ├── metadata/              # Lightweight JSON batch metadata (batch_registry.json)
 │   ├── rejected/              # Rejected, within-batch & cross-batch duplicate CSVs
-│   └── reports/               # ETL/download reports (.json, .txt) and etl.log
+│   └── reports/               # ETL processing reports (.json, .txt) and etl.log
 │
 ├── tests/
-│   ├── test_phase3.py
 │   ├── test_analysis.py
+│   ├── test_cleaning.py
+│   ├── test_etl.py
 │   ├── test_gkg.py
 │   ├── test_loader.py
+│   ├── test_phase3.py
 │   ├── test_schema.py
-│   ├── test_validation.py
-│   ├── test_cleaning.py
 │   ├── test_transformation.py
-│   └── test_etl.py
+│   └── test_validation.py
 │
-├── AUDIT_REPORT.md            # Pre-Phase 1 project audit
-├── PHASE1_REPORT.md           # Phase 1 implementation & verification report
-├── PHASE2_REPORT.md           # Phase 2 exploratory analytics report
-├── PHASE3_REPORT.md           # Phase 3 multi-batch & longitudinal analytics report
-├── graph.html                 # Preserved sample PyVis graph artifact
-├── test_loader.py             # Legacy manual test script (preserved)
+├── TIMESTAMP_COVERAGE_AUDIT.md # Real-data GKG 2.1 timestamp semantics & coverage findings
+├── graph.html                  # Sample PyVis graph artifact
+├── test_loader.py              # Legacy manual test script
 ├── pytest.ini
 ├── requirements.txt
 ├── .gitignore
@@ -99,13 +98,13 @@ InsightGraph/
 
 ---
 
-## Installation & Dependency Setup
+## Installation & Setup
 
-1. Clone or navigate to the project directory:
+1. Navigate to the project directory:
    ```bash
    cd InsightGraph
    ```
-2. (Recommended) Create and activate a virtual environment:
+2. Create and activate a virtual environment:
    ```bash
    python -m venv .venv
    # Windows PowerShell:
@@ -122,179 +121,96 @@ InsightGraph/
 
 ## Running the Application
 
-### Streamlit Data Ingestion & ETL Interface
+Start the Streamlit application:
 
 ```bash
 streamlit run app.py
 ```
 
-In the UI, you can:
-- Choose `Dataset Format Mode` (`Auto-detect`, `GDELT GKG 2.1 (Tab-Separated)`, or `Generic News (CSV / JSON / JSONL)`).
-- Upload a GDELT GKG 2.1 file (`.tsv`, `.gkg`, `.csv`, `.txt`, `.zip`, `.gz`) or a generic `.csv`, `.json`, or `.jsonl` dataset.
-- View the detected format, encoding, compression details, and raw record count.
-- Preview the raw dataset and inspect the detected schema mapping.
-- View the Dataset Validation Report, outlier flags, and rejected/duplicate rows.
-- Execute the ETL pipeline (`Run ETL Pipeline`) and download the resulting `.parquet` dataset, `.txt` processing report, or rejected CSV.
+*(Optional: set `INSIGHTGRAPH_DATA_DIR` to use an isolated directory instead of `data/`.)*
 
-### Programmatic ETL Execution (Independent of Streamlit)
+### Application Workflow
+
+1. **Upload & Process**
+   - Upload one or more GDELT GKG 2.1 batch archives (`.zip`, `.gz`, `.tsv`, `.gkg`) or generic news files (`.csv`, `.json`, `.jsonl`).
+   - Review selected filenames, file sizes, raw preview, schema mapping, and validation metrics.
+   - Click **Process Uploaded Data** to run validation, deduplication, and Parquet export. Re-uploading previously processed GKG batches is handled idempotently (`skipped_existing`).
+2. **Analytics Dashboard**
+   - Reads processed Parquet files directly from `data/processed/` without re-running ETL.
+   - Analyze **Combined Historical Dataset** (with optional Batch UTC and `V2.1DATE` filters) or a **Single Dataset** across five sections:
+     - **Dataset Overview**: unique records, processed batches, publishers, themes, people, organizations, temporal range, and `V2.1DATE == GKGRECORDID[:14]` equality diagnostics.
+     - **Temporal Analysis**: Batch-Time timeline (`15`-minute gap detection) and `V2.1DATE` breakdown; automatically avoids displaying duplicate clocks when `V2.1DATE` matches the GKG batch timestamp across all comparable records, and withholds multi-period charts when only one period exists.
+     - **Theme Exploration**: deduplicated per-record theme counts, interactive theme selector with matching record inspection, and GKG theme taxonomy groups.
+     - **Publisher Analysis**: publisher record counts, percentage contribution, theme breadth, and record inspection (without treating volume as publisher credibility).
+     - **Entity Analysis**: deduplicated person and organization mentions, interactive entity inspection, and GDELT automated-extraction caveats.
+3. **Data History**
+   - Inspect uploaded/processed batch status, record counts, duplicate counts, and ETL processing reports.
+
+---
+
+## Programmatic Usage
+
+### Single-File & Multi-Batch ETL
 
 ```python
-from modules.etl import run_etl
+from modules.etl import discover_raw_gkg_batches, ingest_gkg_batches, run_etl
+from modules.storage import load_combined_batches
+from modules.analysis import run_full_analysis
 
-# GDELT GKG 2.1 (auto-detected or explicit)
-gkg_result = run_etl("path/to/20260408120000.gkg.csv.zip", output_directory="data", dataset_format="gkg_2_1")
-print(gkg_result.format_summary())
+# Single generic or GKG file
+single_result = run_etl("path/to/news_dataset.csv", output_directory="data")
+print(single_result.format_summary())
 
-# Generic CSV / JSON / JSONL
-result = run_etl("path/to/news_dataset.csv", output_directory="data")
-print(result.format_summary())
+# Multi-batch GKG ingestion with cross-batch deduplication
+raw_files = discover_raw_gkg_batches("data/raw")
+summary = ingest_gkg_batches(raw_files, output_directory="data")
+
+# Combined historical analytics
+combined_df, info = load_combined_batches("data")
+results = run_full_analysis(combined_df, top_n=15, freq="D")
 ```
 
 ---
 
-## Supported File Formats
+## Supported Formats & Schemas
 
 | Format | Extensions | Notes |
 | --- | --- | --- |
-| **GDELT GKG 2.1** | `.gkg`, `.tsv`, `.gkg.csv`, `.gkg.csv.zip`, `.gkg.csv.gz`, `.txt` (with GKG mode) | Tab-separated (`\t`) 27-field format per the official GKG 2.1 Codebook; supports headerless raw files, headered exports, and `.zip`/`.gz` compression. |
-| CSV | `.csv` (case-insensitive) | Captures column-mismatch rows without crashing; tries UTF-8-SIG, UTF-8, CP1252, Latin-1. |
-| Standard JSON | `.json` (case-insensitive) | Supports JSON arrays of objects, single objects, or container keys (`articles`, `data`, `records`, `items`, `results`, `news`). Automatically falls back to JSONL if `.json` contains JSON Lines. |
-| JSON Lines | `.jsonl` (case-insensitive) | Line-by-line parsing; skips malformed lines while logging line numbers and raw snippets. |
+| **GDELT GKG 2.1** | `.gkg`, `.tsv`, `.gkg.csv`, `.gkg.csv.zip`, `.gkg.csv.gz`, `.txt` (GKG mode) | Tab-separated (`\t`) 27-field format per the official [GDELT GKG 2.1 Codebook](https://data.gdeltproject.org/documentation/GDELT-Global_Knowledge_Graph_Codebook-V2.1.pdf); supports headerless files, headered exports, `.zip`/`.gz`, and oversized `Extras` fields. |
+| **CSV** | `.csv` | Captures column-mismatch rows cleanly; falls back across UTF-8-SIG, UTF-8, CP1252, Latin-1. |
+| **JSON / JSONL** | `.json`, `.jsonl` | Supports arrays, objects, container keys (`articles`, `data`, `records`, `items`, `results`, `news`), and line-by-line JSONL fallback. |
 
----
+### Timestamp Semantics
 
-## GDELT GKG 2.1 Input & Schema Details
+InsightGraph keeps three timestamps strictly separate (see [TIMESTAMP_COVERAGE_AUDIT.md](TIMESTAMP_COVERAGE_AUDIT.md)):
 
-InsightGraph follows the official [GDELT Global Knowledge Graph Codebook V2.1](https://data.gdeltproject.org/documentation/GDELT-Global_Knowledge_Graph_Codebook-V2.1.pdf) 27-field tab-delimited specification:
+1. **GKG Batch Timestamp (`gkg_batch_timestamp_utc`)**: Extracted from the first 14 digits (`YYYYMMDDHHMMSS`) of `GKGRECORDID` in UTC (`15`-minute GDELT export cycle).
+2. **GDELT Document/Update Timestamp (`V2.1DATE` → `gkg_publication_date` & compatibility alias `gkg_date`, naive)**: Parsed from `V2.1DATE` (`YYYYMMDDHHMMSS` or `0` for special collections). In five audited live GDELT Web-feed batches (`2026-12-11 14:00`–`15:00 UTC`, `6,353` records), `V2.1DATE` matched `GKGRECORDID[:14]` on `100%` of records (`6,353 / 6,353`) even when URLs carried other dates (`24 / 1,038` dated URLs), so `V2.1DATE` must **not** be interpreted as original newsroom article publication time (other GDELT collections may behave differently).
+3. **ETL Processing Timestamp (`etl_processed_at_utc`)**: Recorded in UTC when InsightGraph processed the dataset.
 
-1. `GKGRECORDID` (primary document identifier, `YYYYMMDDHHMMSS-X` / `-TX`)
-2. `V2.1DATE` (`YYYYMMDDHHMMSS` or `0` for special collections, preserved raw and parsed into timezone-naive `gkg_publication_date` / `gkg_date`, distinct from UTC `gkg_batch_timestamp_utc` extracted from `GKGRECORDID` and UTC `etl_processed_at_utc`)
-3. `SourceCollectionIdentifier` (`1`–`6+`, parsed to `source_collection_id_int` + `source_collection_label`)
-4. `SourceCommonName`
-5. `DocumentIdentifier` (checked as HTTP/HTTPS URL when `SourceCollectionIdentifier == 1` or HTTP-prefixed)
-6. `Counts` / 7. `V2Counts` (`;`-delimited, `#`-separated subfields)
-8. `Themes` / 9. `V2Themes` (`;`-delimited; `V2Themes` carries `Theme,Offset`)
-10. `Locations` / 11. `V2Locations` (`;`-delimited, `#`-separated geographic components + lat/lon bounds check)
-12. `Persons` / 13. `V2Persons` (`;`-delimited; `V2Persons` carries `Name,Offset`)
-14. `Organizations` / 15. `V2Organizations` (`;`-delimited; `V2Organizations` carries `Organization,Offset`)
-16. `V2Tone` (7 comma-separated numeric values parsed into `v2tone_tone`, `v2tone_positive`, `v2tone_negative`, `v2tone_polarity`, `v2tone_activity_density`, `v2tone_self_group_density`, `v2tone_word_count`)
-17. `Dates` (`;`-delimited date components)
-18. `GCAM` (`,`-delimited `key:value` metrics)
-19. `SharingImage` / 20. `RelatedImages` / 21. `SocialImageEmbeds` / 22. `SocialVideoEmbeds`
-23. `Quotations` (`#`-delimited blocks, `|`-separated `Offset|Length|Verb|Quote`)
-24. `AllNames` (`;`-delimited `Name,Offset`)
-25. `Amounts` (`;`-delimited `Amount,Object,Offset`)
-26. `TranslationInfo` (key-value tags such as `srclc:fra`)
-27. `Extras` (XML metadata extensions)
+### Storage & Deduplication
 
-Key GKG 2.1 rules:
-- All 27 original raw fields are preserved untouched alongside JSON-serialized `parsed_*` columns and typed numeric/datetime columns.
-- `GKGRECORDID` is preserved as-is and used for duplicate detection (distinct records sharing `SourceCommonName` or `Themes` are never merged).
-- Unusual numeric values (e.g., `|V2Tone| > 20` within `[-100, 100]` as a configurable warning threshold, or `v2tone_word_count > Q3 + 3*IQR` when `n >= 10`) are flagged in `outlier_flags` and retained without modification.
-
----
-
-## Standardized Generic Article Schema
-
-Every processed dataset is mapped to the following canonical schema (preserving any extra input columns as metadata):
-
-| Field | Role | Example Incoming Aliases |
-| --- | --- | --- |
-| `article_id` | Optional (deterministically generated if absent) | `article_id`, `id`, `news_id`, `GlobalEventID` |
-| `title` | Core text (at least `title` or `content` required) | `title`, `headline`, `article_title`, `news_title` |
-| `content` | Core text (at least `title` or `content` required) | `content`, `description`, `short_description`, `text`, `article`, `body` |
-| `published_at` | Optional (standardized to UTC timestamp) | `published_at`, `date`, `timestamp`, `publish_date`, `SQLDATE` |
-| `category` | Optional (Title Case; defaults to `Uncategorized`) | `category`, `section`, `topic`, `themes` |
-| `source` | Optional (normalized name/domain; defaults to `Unknown`) | `source`, `publisher`, `news_source`, `SourceCommonName` |
-| `url` | Optional (validated HTTP/HTTPS) | `url`, `link`, `article_url`, `SOURCEURL` |
-| `country` | Optional (ISO code/Title Case; defaults to `Unknown`) | `country`, `location`, `country_name`, `ActionGeo_CountryCode` |
-
----
-
-## Data Storage Structure
-
-All ETL runs write collision-free, timestamped artifacts (`<dataset_stem>_<YYYYMMDD_HHMMSS>_<uid>`) under `data/`:
-
-- `data/raw/` — Preserved copy of the original input file.
-- `data/processed/` — Standardized, cleaned, deduplicated Parquet file (`*.parquet`).
-- `data/rejected/` — Rejected and duplicate records with `rejection_reason` (`*_rejected.csv`).
-- `data/reports/` — Structured JSON summary (`*_report.json`), human-readable text report (`*_report.txt`), and execution log (`etl.log`).
+- **Cross-batch deduplication**: `GKGRECORDID` is checked incrementally via PyArrow column projection against prior processed batch Parquets, keeping earliest-batch provenance and logging duplicates to `data/rejected/`.
+- **Atomic metadata**: `data/metadata/batch_registry.json` and Parquet outputs write via temporary files swapped with `os.replace()`.
+- **No modifications to raw fields**: All `27` original GKG 2.1 columns are preserved untouched alongside parsed/typed columns; statistical `V2Tone`/word-count outliers are flagged and retained rather than altered or dropped.
 
 ---
 
 ## Testing
 
-Run the automated `pytest` test suite from the `InsightGraph` directory:
+Run the full automated test suite:
 
 ```bash
 python -m pytest -v
 ```
 
-Test coverage includes GDELT GKG 2.1 codebook-based fixtures (tab-separated headerless/headered loading, `.zip`/`.gz` decompression, 27-field mapping, multi-value field parsing, UTC date & `V2Tone` numeric validation, outlier retention, and `GKGRECORDID` deduplication), as well as generic CSV/JSON/JSONL loading, encoding fallback, malformed records, empty datasets, schema mapping, validation reporting, text/date cleaning, deterministic `article_id` generation, Parquet round-trip persistence, and failed ETL scenarios.
-
 ---
 
-## Phase 2 Exploratory Data Analytics
+## Known Limitations
 
-`modules/analysis.py` reads processed Parquet files from `data/processed/` directly and powers the **Phase 2: Exploratory Analytics & NLP** tab in `app.py`:
-
-```python
-from modules.analysis import (
-    filter_records_by_theme,
-    load_processed_parquet,
-    run_full_analysis,
-)
-
-df = load_processed_parquet("data/processed/gkg_sample_20261211_072452_1fe5a2.parquet")
-results = run_full_analysis(df, top_n=15, freq="D")
-matches = filter_records_by_theme(df, results["themes"]["all_themes"][0])
-```
-
-Implemented capabilities:
-- **Dataset Overview** (`compute_dataset_overview`): record count, unique publishers, unique themes, unique people, unique organizations, and date/time coverage (without tone or geographic metrics).
-- **Temporal Analysis** (`analyze_time_trends`, `analyze_coverage_over_time`): detects single-batch vs. multi-timestamp datasets; displays exact batch timestamp and count for single 15-minute GKG batches rather than misleading daily/weekly/monthly trend charts, while remaining ready for multi-batch Parquet data.
-- **Theme Exploration** (`analyze_themes`, `analyze_topics`, `filter_records_by_theme`): deduplicated per-record theme counts (noting non-mutually-exclusive multi-theme records), interactive theme selection with matching record inspection, and GKG theme taxonomy grouping (without unverified clustering).
-- **Publisher Analysis** (`analyze_sources`, `filter_records_by_source`): publisher record counts, percentage share, unique theme breadth, and matching record inspection (without equating volume with credibility).
-- **Entity Analysis** (`analyze_entities`, `filter_records_by_entity`): deduplicated person and organization mentions with case/whitespace normalization, matching record inspection, and explicit automated-extraction caveats.
-
----
-
-## Phase 3 Multi-Batch Downloading, Ingestion & Longitudinal Analytics
-
-### Manual GDELT GKG 2.1 Downloader
-
-`modules/gkg_downloader.py` parses official GDELT v2 manifests (`lastupdate.txt` or `masterfilelist.txt`) for exact `.gkg.csv.zip` URLs, verifies byte size, MD5 checksum, and ZIP integrity, and skips valid existing files:
-
-```bash
-# Download the latest 15-minute batch from lastupdate.txt
-python -m modules.gkg_downloader --manifest https://data.gdeltproject.org/gdeltv2/lastupdate.txt --output-dir data --recent 1
-
-# Download the 4 most recent batches from masterfilelist.txt
-python -m modules.gkg_downloader --manifest https://data.gdeltproject.org/gdeltv2/masterfilelist.txt --output-dir data --recent 4
-```
-
-### Batch Ingestion & Combined Historical Loading
-
-```python
-from modules.etl import discover_raw_gkg_batches, ingest_gkg_batches
-from modules.storage import load_combined_batches
-from modules.analysis import run_full_analysis
-
-raw_files = discover_raw_gkg_batches("data/raw")
-summary = ingest_gkg_batches(raw_files, output_directory="data")
-combined_df, info = load_combined_batches("data")
-results = run_full_analysis(combined_df, top_n=15, freq="D")
-```
-
-- **Timestamp separation**: `gkg_batch_timestamp_utc` (from `GKGRECORDID` first 14 digits, UTC), `gkg_publication_date` / `gkg_date` (from `V2.1DATE`, naive), and `etl_processed_at_utc` (ETL processing UTC).
-- **Incremental cross-batch deduplication**: `GKGRECORDID` is checked via PyArrow column projection against prior batches in `data/metadata/batch_registry.json`, preserving earliest batch provenance and logging cross-batch duplicates to `data/rejected/`.
-- **Longitudinal dashboard**: Tab 2 supports both `"Single Processed Parquet"` and `"Combined Historical Batches"` with separate **Publication-Time Analysis** and **Batch-Time Analysis**; Tab 3 (`Phase 3: Multi-Batch Ingestion & History`) manages batch processing, reports, and opt-in downloads.
-
----
-
-## Known Limitations & Deferred Work
-
-- **Live multi-batch data not bundled**: Automated tests use mocked HTTP responses and synthetic multi-batch fixtures; real-world multi-batch ingestion requires running the manual downloader commands above.
-- **No full article text in GKG 2.1**: GKG 2.1 does not redistribute article titles or body text in all records; record inspection displays available fields without inventing titles or content.
-- **Deliberately excluded from Phase 2/3 UI**: Geographic analysis, V2Tone analysis, keyword extraction, and TF-IDF/KMeans clustering remain removed from the dashboard (while all original GKG columns remain preserved in Parquet).
-- Legacy `test_loader.py` references missing `data/gdelt_sample.csv`, `data/huffpost.json`, and `modules/visualize.py`.
+- **Original article publication time is not reliably established**: In standard live GKG 2.1 Web feeds, `V2.1DATE` reflects GDELT's 15-minute update timestamp rather than newsroom publish timestamps.
+- **No full article text in GKG 2.1**: Record inspection displays available GDELT fields without inventing titles or body content.
+- **Audited live batch sample scope**: Real-data batch verification covered five consecutive Web-feed batches (`6,353` records spanning `1` hour on `2026-12-11`); multi-day historical behavior relies on uploaded multi-day batches and synthetic test fixtures.
+- **Single-writer registry updates**: `batch_registry.json` uses atomic file replacement without cross-process locking; avoid running concurrent ingestion writers against the same data directory.
+- **Excluded exploratory views**: Geographic coverage, V2Tone charts, keyword extraction, and TF-IDF/KMeans clustering are intentionally omitted from the UI while all raw GKG columns remain preserved in Parquet.
+- Legacy `test_loader.py` in the repository root references missing `data/gdelt_sample.csv`, `data/huffpost.json`, and `modules/visualize.py`.

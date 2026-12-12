@@ -503,6 +503,21 @@ def ingest_gkg_batch(
                     status="skipped_existing",
                     batch_timestamp_utc=existing_meta.get("batch_timestamp_utc") or batch_ts_iso,
                     parquet_path=Path(prev_pq),
+                    rejected_path=(
+                        Path(existing_meta["rejected_path"])
+                        if existing_meta.get("rejected_path")
+                        else None
+                    ),
+                    report_json_path=(
+                        Path(existing_meta["report_json_path"])
+                        if existing_meta.get("report_json_path")
+                        else None
+                    ),
+                    report_path=(
+                        Path(existing_meta["report_path"])
+                        if existing_meta.get("report_path")
+                        else None
+                    ),
                     raw_record_count=int(existing_meta.get("raw_record_count") or 0),
                     valid_count=int(existing_meta.get("valid_count") or 0),
                     invalid_count=int(existing_meta.get("invalid_count") or 0),

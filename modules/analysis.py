@@ -64,6 +64,48 @@ def load_processed_parquet(path: Union[str, Path]) -> pd.DataFrame:
     return pd.read_parquet(target, engine="pyarrow")
 
 
+def _compute_v21date_batch_equality_stats(
+    dt_series: pd.Series,
+    batch_ts_series: pd.Series,
+) -> dict[str, Any]:
+    """Compare valid V2.1DATE values dynamically against GKGRECORDID batch timestamps (UTC).
+
+    Safely handles missing/invalid values and never assumes equality across collections.
+    """
+    if len(dt_series) == 0 or len(batch_ts_series) == 0:
+        return {
+            "v21date_batch_comparable_records": 0,
+            "v21date_equals_batch_records": 0,
+            "v21date_equals_batch_pct": None,
+            "v21date_matches_batch_all": False,
+        }
+
+    pub_dt = pd.to_datetime(dt_series, errors="coerce")
+    if getattr(pub_dt.dt, "tz", None) is not None:
+        pub_dt = pub_dt.dt.tz_convert("UTC").dt.tz_localize(None)
+
+    batch_utc = pd.to_datetime(batch_ts_series, utc=True, errors="coerce")
+    batch_naive = batch_utc.dt.tz_convert("UTC").dt.tz_localize(None)
+
+    comparable_mask = pub_dt.notna() & batch_naive.notna()
+    comparable_count = int(comparable_mask.sum())
+    if comparable_count == 0:
+        return {
+            "v21date_batch_comparable_records": 0,
+            "v21date_equals_batch_records": 0,
+            "v21date_equals_batch_pct": None,
+            "v21date_matches_batch_all": False,
+        }
+
+    matched_count = int((pub_dt.loc[comparable_mask] == batch_naive.loc[comparable_mask]).sum())
+    return {
+        "v21date_batch_comparable_records": comparable_count,
+        "v21date_equals_batch_records": matched_count,
+        "v21date_equals_batch_pct": round((matched_count / comparable_count) * 100.0, 2),
+        "v21date_matches_batch_all": matched_count == comparable_count,
+    }
+
+
 def detect_analysis_schema(df: pd.DataFrame) -> str:
     """Detect whether a DataFrame follows GKG 2.1 or generic InsightGraph schema."""
     if df is None or len(df.columns) == 0:
@@ -84,7 +126,11 @@ def detect_analysis_schema(df: pd.DataFrame) -> str:
 
 
 def _resolve_date_series(df: pd.DataFrame) -> tuple[pd.Series, Optional[str]]:
-    """Return a clean timezone-naive source publication datetime64[ns] Series and column name."""
+    """Return a clean timezone-naive GKG document/update datetime64[ns] Series and column name.
+
+    For GKG 2.1 datasets this resolves `gkg_publication_date` / `gkg_date` / `V2.1DATE`
+    (keeping the stored column names intact for compatibility).
+    """
     if df.empty:
         return pd.Series(dtype="datetime64[ns]", index=df.index), None
 
@@ -386,6 +432,10 @@ def compute_dataset_overview(
             "unique_batch_timestamps_count": 0,
             "valid_date_records": 0,
             "missing_date_records": 0,
+            "v21date_batch_comparable_records": 0,
+            "v21date_equals_batch_records": 0,
+            "v21date_equals_batch_pct": None,
+            "v21date_matches_batch_all": False,
         }
 
     sources, missing_sources = _resolve_source_series(scoped)
@@ -419,6 +469,8 @@ def compute_dataset_overview(
     else:
         total_batches = 1
 
+    equality_stats = _compute_v21date_batch_equality_stats(dt_series, batch_ts)
+
     return {
         "schema_type": schema_type,
         "total_records": int(total_records),
@@ -443,6 +495,7 @@ def compute_dataset_overview(
         "unique_batch_timestamps_count": int(valid_batch_ts.nunique()),
         "valid_date_records": int(len(valid_dt)),
         "missing_date_records": int(dt_series.isna().sum()),
+        **equality_stats,
     }
 
 
@@ -523,7 +576,7 @@ def analyze_coverage_over_time(
     start_date: Optional[Any] = None,
     end_date: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Compute publication-time trends and GDELT batch-time ingestion coverage."""
+    """Compute V2.1DATE temporal aggregation and GDELT batch-time ingestion coverage."""
     scoped = _filter_by_date_range(df, start_date=start_date, end_date=end_date)
     dt_series, date_col = _resolve_date_series(scoped)
     valid_mask = dt_series.notna()
@@ -547,18 +600,26 @@ def analyze_coverage_over_time(
     else:
         batches = pd.DataFrame(columns=["timestamp", "record_count", "unique_sources"])
 
-    note = ""
-    if len(valid_dt) == 0:
-        note = "No valid source publication timestamps are available for publication-time analysis."
-    elif is_single_pub:
-        note = (
-            f"All {len(valid_dt):,} dated records share a single source publication timestamp "
-            f"({valid_dt.iloc[0]}). Publication-time trend charts are withheld until multiple "
-            "distinct publication timestamps are available."
-        )
-
     # Batch-time analysis (from GKGRECORDID batch timestamp, UTC)
     batch_ids, batch_ts_series = _resolve_batch_series(scoped)
+    equality_stats = _compute_v21date_batch_equality_stats(dt_series, batch_ts_series)
+
+    note = ""
+    if len(valid_dt) == 0:
+        note = "No valid V2.1DATE timestamps are available for document/update temporal analysis."
+    elif is_single_pub:
+        note = (
+            f"All {len(valid_dt):,} dated records share a single GDELT document/update timestamp "
+            f"(V2.1DATE: {valid_dt.iloc[0]}), which does not establish individual newsroom publish times. "
+            "Period trend charts are withheld until multiple distinct timestamps are available."
+        )
+    elif equality_stats["v21date_matches_batch_all"]:
+        note = (
+            f"In 100.0% ({equality_stats['v21date_equals_batch_records']:,}/"
+            f"{equality_stats['v21date_batch_comparable_records']:,}) of comparable records, "
+            "V2.1DATE equals the GKG batch timestamp (GKGRECORDID prefix) rather than independent "
+            "article-level publish time."
+        )
     valid_b_mask = batch_ts_series.notna()
     valid_b_ts = batch_ts_series.loc[valid_b_mask]
     unique_batch_ts = int(valid_b_ts.nunique())
@@ -650,6 +711,7 @@ def analyze_coverage_over_time(
         "latest_date": valid_dt.max() if not valid_dt.empty else None,
         "is_single_timestamp_batch": is_single_pub,
         "note": note,
+        **equality_stats,
         # Batch-time perspective
         "batch_timeline": batch_timeline,
         "batch_daily": batch_daily,

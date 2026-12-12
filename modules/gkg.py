@@ -185,10 +185,16 @@ def extract_gkg_batch_timestamp(
 def parse_gkg_date(value: Any) -> tuple[Optional[pd.Timestamp], Optional[str]]:
     """Parse a documented GKG 2.1 V2.1DATE value (YYYYMMDDHHMMSS or 0).
 
-    Per the GKG 2.1 codebook, `0` indicates unknown/not-applicable publication
-    dates in special collections and is accepted without error. Returns a
-    timezone-naive Timestamp (because the codebook does not guarantee UTC for
-    all source publication dates) and error_reason. Never invents replacement dates.
+    Per the GKG 2.1 codebook, `V2.1DATE` (`DATE`) is formatted as YYYYMMDDHHMMSS
+    (or `0` when unknown/inapplicable in special historical collections).
+    In GDELT's standard 15-minute live Web news feed (`SourceCollectionIdentifier == 1`),
+    `V2.1DATE` typically mirrors the 15-minute GDELT batch update timestamp across
+    every row in the file rather than representing exact article-level newsroom
+    publish time; archival/special collections may differ.
+
+    Returns a timezone-naive Timestamp (preserving backward compatibility and
+    avoiding unverified UTC assertions on special collections) and error_reason.
+    Never invents replacement dates.
     """
     if is_missing_value(value):
         return None, None
@@ -824,7 +830,10 @@ def parse_gkg_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int],
     working["gkg_batch_id"] = pd.Series(batch_ids, index=working.index, dtype="string")
     working["gkg_batch_timestamp_utc"] = pd.to_datetime(batch_timestamps, utc=True)
 
-    # 2. Source publication timestamp (V2.1DATE, timezone-naive, never invented)
+    # 2. GDELT document/update timestamp (V2.1DATE, timezone-naive, never invented).
+    # Note: In live 15-min Web feeds this commonly matches the GDELT update batch
+    # timestamp rather than exact newsroom article publish time; column names
+    # `gkg_publication_date` and `gkg_date` are retained for compatibility.
     parsed_dates: list[Any] = []
     date_errors: list[Optional[str]] = []
     for val in working["V2.1DATE"]:

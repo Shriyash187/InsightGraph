@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "updated_at_utc": "2026-12-12T09:21:51.745504+00:00",
+  "batches": {
+    "20261212093000": {
+      "batch_id": "20261212093000",
+      "batch_timestamp_utc": "2026-12-12T09:30:00+00:00",
+      "filename": "20261212093000.gkg.csv.zip",
+      "url": "http://data.gdeltproject.org/gdeltv2/20261212093000.gkg.csv.zip",
+      "size_bytes": 2748349,
+      "md5_expected": "8b7c43e415e2e72690d382e03c0bcdc8",
+      "md5_actual": null,
+      "status": "unavailable",
+      "attempts": 3,
+      "http_status": 404,
+      "last_error": "HTTP Error 404: Not Found",
+      "destination": null,
+      "first_seen_at_utc": "2026-12-12T09:21:51.744247+00:00",
+      "last_attempt_at_utc": "2026-12-12T09:21:51.744247+00:00"
+    }
+  }
+}

@@ -435,6 +435,13 @@ def _coerce_utc_bound(val: Any, *, end_of_day_if_date_only: bool = False) -> Opt
 
 
 def _coerce_naive_bound(val: Any, *, end_of_day_if_date_only: bool = False) -> Optional[pd.Timestamp]:
+    """Normalize a pub_start/pub_end filter bound to timezone-naive Timestamp for V2.1DATE filtering.
+
+    Because `gkg_publication_date` / `gkg_date` are stored timezone-naive (special collections do
+    not guarantee UTC), timezone-naive bounds are compared directly (`>=` / `<=`), whereas
+    timezone-aware inputs are normalized to UTC and stripped of `tzinfo` before comparison.
+    Date-only strings (length <= 10) expand to `23:59:59.999999` when `end_of_day_if_date_only=True`.
+    """
     if val is None or (isinstance(val, str) and not val.strip()):
         return None
     ts = pd.to_datetime(val, errors="coerce")
@@ -461,9 +468,14 @@ def load_combined_batches(
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Combine multiple processed Parquet batches into a single historical DataFrame.
 
-    Supports filtering by batch timestamp and source publication timestamp, skips
-    missing/corrupted Parquet files with warnings, and removes cross-batch
-    duplicate GKGRECORDIDs while preserving earliest-batch provenance.
+    Supports inclusive filtering by batch timestamp (`batch_start`/`batch_end`, UTC) and
+    `V2.1DATE` (`pub_start`/`pub_end`, timezone-naive comparison; aware bounds normalize to UTC).
+    The file-level pre-filter retains standalone/registry entries whose file metadata lacks a
+    batch timestamp so row-level `gkg_batch_timestamp_utc` can be inspected after backfilling
+    from `GKGRECORDID`; at row level, records with `NaT` `gkg_batch_timestamp_utc` are excluded
+    whenever `batch_start` or `batch_end` is specified.
+    Skips missing/corrupted Parquet files with warnings and deduplicates `GKGRECORDID` keeping
+    earliest-batch provenance.
     """
     batches_df = list_processed_batches(base_dir, include_standalone=include_standalone)
     info: dict[str, Any] = {
@@ -482,7 +494,9 @@ def load_combined_batches(
         allowed = {str(b).strip() for b in batch_ids}
         target_df = target_df[target_df["batch_id"].isin(allowed)]
 
-    # Pre-filter batches by known batch timestamp range to avoid reading unneeded Parquets
+    # Pre-filter registered batches by metadata batch timestamp range.
+    # Entries with `NaT` file-level batch_timestamp_utc (e.g. standalone Parquets) are
+    # kept here so they can be opened, backfilled from GKGRECORDID, and filtered row-by-row below.
     b_start_ts = _coerce_utc_bound(batch_start)
     b_end_ts = _coerce_utc_bound(batch_end, end_of_day_if_date_only=True)
     if not target_df.empty and (b_start_ts is not None or b_end_ts is not None):
@@ -495,6 +509,11 @@ def load_combined_batches(
         keep = parsed_bts.isna() | in_range
         target_df = target_df[keep]
 
+    p_start_ts = _coerce_naive_bound(pub_start)
+    p_end_ts = _coerce_naive_bound(pub_end, end_of_day_if_date_only=True)
+    need_pub_filter = p_start_ts is not None or p_end_ts is not None
+    extra_pub_cols_loaded: set[str] = set()
+
     frames: list[pd.DataFrame] = []
     for _, row in target_df.iterrows():
         pq_raw = row["parquet_path"]
@@ -504,9 +523,17 @@ def load_combined_batches(
             continue
         try:
             if columns is not None:
-                # Ensure provenance & timestamp columns needed for dedup/filtering are loaded
-                read_cols = list(dict.fromkeys(list(columns) + ["GKGRECORDID"]))
-                part = pd.read_parquet(pq_raw, columns=read_cols, engine="pyarrow")
+                import pyarrow.parquet as pq
+
+                schema_names = set(pq.ParquetFile(pq_raw).schema_arrow.names)
+                read_cols = [c for c in list(dict.fromkeys(list(columns) + ["GKGRECORDID"])) if c in schema_names]
+                if need_pub_filter:
+                    for pub_cand in ("gkg_publication_date", "gkg_date"):
+                        if pub_cand in schema_names and pub_cand not in read_cols:
+                            read_cols.append(pub_cand)
+                            if pub_cand not in columns:
+                                extra_pub_cols_loaded.add(pub_cand)
+                part = pd.read_parquet(pq_raw, columns=read_cols or None, engine="pyarrow")
             else:
                 part = pd.read_parquet(pq_raw, engine="pyarrow")
         except Exception as exc:
@@ -545,10 +572,8 @@ def load_combined_batches(
             mask &= bts <= b_end_ts
         combined = combined.loc[mask].reset_index(drop=True)
 
-    # Row-level publication timestamp filter
-    p_start_ts = _coerce_naive_bound(pub_start)
-    p_end_ts = _coerce_naive_bound(pub_end, end_of_day_if_date_only=True)
-    if p_start_ts is not None or p_end_ts is not None:
+    # Row-level GKG document/update timestamp (V2.1DATE) filter
+    if need_pub_filter:
         pub_col = (
             "gkg_publication_date"
             if "gkg_publication_date" in combined.columns
@@ -562,6 +587,9 @@ def load_combined_batches(
             if p_end_ts is not None:
                 mask &= pts <= p_end_ts
             combined = combined.loc[mask].reset_index(drop=True)
+        drop_extra = [c for c in extra_pub_cols_loaded if c in combined.columns]
+        if drop_extra:
+            combined = combined.drop(columns=drop_extra)
 
     # Cross-batch deduplication keeping earliest batch provenance
     if deduplicate and "GKGRECORDID" in combined.columns and not combined.empty:

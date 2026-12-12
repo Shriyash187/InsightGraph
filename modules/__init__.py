@@ -25,14 +25,6 @@ from modules.etl import (
     run_etl,
 )
 from modules.gkg import GKG_21_COLUMNS, GKGValidationConfig, extract_gkg_batch_timestamp
-from modules.gkg_downloader import (
-    DownloadReport,
-    ManifestEntry,
-    download_gkg_batches,
-    fetch_manifest_entries,
-    parse_manifest_lines,
-    select_manifest_batches,
-)
 from modules.loader import (
     DataIngestionError,
     EmptyDatasetError,
@@ -52,14 +44,12 @@ from modules.validation import ValidationReport, validate_dataset
 __all__ = [
     "BatchIngestionResult",
     "DataIngestionError",
-    "DownloadReport",
     "EmptyDatasetError",
     "ETLResult",
     "GKG_21_COLUMNS",
     "GKGValidationConfig",
     "LoadResult",
     "MalformedFileError",
-    "ManifestEntry",
     "MultiBatchIngestionSummary",
     "SchemaDetectionResult",
     "UnsupportedFileFormatError",
@@ -73,9 +63,7 @@ __all__ = [
     "compute_dataset_overview",
     "detect_schema",
     "discover_raw_gkg_batches",
-    "download_gkg_batches",
     "extract_gkg_batch_timestamp",
-    "fetch_manifest_entries",
     "filter_records_by_entity",
     "filter_records_by_source",
     "filter_records_by_theme",
@@ -87,9 +75,7 @@ __all__ = [
     "load_combined_batches",
     "load_dataset",
     "load_processed_parquet",
-    "parse_manifest_lines",
     "run_etl",
     "run_full_analysis",
-    "select_manifest_batches",
     "validate_dataset",
 ]

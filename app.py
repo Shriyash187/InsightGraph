@@ -1,8 +1,10 @@
-"""InsightGraph — Phase 1 Ingestion, Phase 2 Analytics & Phase 3 Multi-Batch Streamlit App."""
+"""InsightGraph — Upload, Process & Analyze News Data Platform."""
 
 from __future__ import annotations
 
+import hashlib
 import io
+import os
 from pathlib import Path
 from typing import Any
 
@@ -19,27 +21,24 @@ from modules.analysis import (
     run_full_analysis,
 )
 from modules.etl import (
+    BatchIngestionResult,
     ETLResult,
-    discover_raw_gkg_batches,
+    ingest_gkg_batch,
     ingest_gkg_batches,
     run_etl,
 )
 from modules.gkg import GKG_21_COLUMNS
-from modules.gkg_downloader import (
-    LASTUPDATE_URL,
-    MASTERFILELIST_URL,
-    download_gkg_batches,
-)
 from modules.loader import DataIngestionError, load_dataset
 from modules.schema import STANDARD_SCHEMA_FIELDS, detect_schema
 from modules.storage import (
+    compute_file_md5,
     ensure_storage_dirs,
     list_processed_batches,
     load_combined_batches,
 )
 from modules.validation import validate_dataset
 
-DATA_OUTPUT_DIR = Path("data")
+DATA_OUTPUT_DIR = Path(os.environ.get("INSIGHTGRAPH_DATA_DIR", "data"))
 
 FORMAT_MODE_OPTIONS = {
     "Auto-detect": None,
@@ -48,207 +47,439 @@ FORMAT_MODE_OPTIONS = {
 }
 
 
-def _render_phase1_ingestion_tab(
-    dataset_format: str | None,
-    save_raw_copy: bool,
-    preview_rows: int,
-) -> None:
-    """Render the Phase 1 file upload, schema detection, validation, and ETL UI."""
-    uploaded_file = st.file_uploader(
-        "Upload a dataset (GDELT GKG 2.1 .tsv/.csv/.gkg/.zip/.gz, or generic CSV/JSON/JSONL)",
-        type=["csv", "tsv", "gkg", "txt", "json", "jsonl", "zip", "gz"],
-    )
+def _save_uploaded_raw_file(raw_dir: Path, filename: str, raw_bytes: bytes) -> Path:
+    """Persist an uploaded file safely under raw_dir without overwriting different existing files."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(filename).name
+    dest = raw_dir / safe_name
+    payload_md5 = hashlib.md5(raw_bytes).hexdigest()
 
-    if uploaded_file is None:
-        st.info(
-            "Upload a GDELT GKG 2.1 file (raw or .zip/.gz) or a CSV/JSON/JSONL dataset "
-            "to inspect schema, validate records, and run ETL."
+    if dest.exists():
+        if compute_file_md5(dest).lower() == payload_md5.lower():
+            return dest
+        # Preserve original existing file if a different file happens to share its name
+        stem = dest.stem
+        suffix = "".join(dest.suffixes)
+        if suffix and dest.name.endswith(suffix):
+            stem = dest.name[: -len(suffix)]
+        dest = raw_dir / f"{stem}_{payload_md5[:6]}{suffix}"
+
+    tmp_path = raw_dir / f".{safe_name}.{payload_md5[:6]}.tmp"
+    tmp_path.write_bytes(raw_bytes)
+    os.replace(tmp_path, dest)
+    return dest
+
+
+def _render_file_output_downloads(
+    *,
+    parquet_path: Path | None,
+    txt_report_path: Path | None,
+    json_report_path: Path | None,
+    rejected_path: Path | None,
+    key_prefix: str,
+) -> None:
+    """Render working download buttons for generated ETL artifacts that exist on disk."""
+    buttons: list[tuple[str, bytes, str, str, str]] = []
+    if parquet_path and parquet_path.exists():
+        buttons.append(
+            (
+                "Download Processed Parquet",
+                parquet_path.read_bytes(),
+                parquet_path.name,
+                "application/octet-stream",
+                f"{key_prefix}_parquet",
+            )
         )
+    if txt_report_path and txt_report_path.exists():
+        buttons.append(
+            (
+                "Download ETL Report (.txt)",
+                txt_report_path.read_bytes(),
+                txt_report_path.name,
+                "text/plain",
+                f"{key_prefix}_report_txt",
+            )
+        )
+    if json_report_path and json_report_path.exists():
+        buttons.append(
+            (
+                "Download ETL Report (.json)",
+                json_report_path.read_bytes(),
+                json_report_path.name,
+                "application/json",
+                f"{key_prefix}_report_json",
+            )
+        )
+    if rejected_path and rejected_path.exists():
+        buttons.append(
+            (
+                "Download Rejected Records (.csv)",
+                rejected_path.read_bytes(),
+                rejected_path.name,
+                "text/csv",
+                f"{key_prefix}_rejected_csv",
+            )
+        )
+
+    if not buttons:
+        st.caption("No output files are available for download for this item.")
         return
 
-    raw_bytes = uploaded_file.getvalue()
-    file_signature = (uploaded_file.name, len(raw_bytes), dataset_format)
+    cols = st.columns(len(buttons))
+    for col, (label, data, file_name, mime, key) in zip(cols, buttons):
+        col.download_button(
+            label=label,
+            data=data,
+            file_name=file_name,
+            mime=mime,
+            key=key,
+        )
 
-    if st.session_state.get("last_file_signature") != file_signature:
-        st.session_state["last_file_signature"] = file_signature
-        st.session_state.pop("etl_result", None)
 
-    # 1. Load & Inspect
+def _is_gkg_upload(filename: str, raw_bytes: bytes, dataset_format: str | None) -> tuple[bool, str | None]:
+    """Detect whether an uploaded payload is GKG 2.1 or generic, returning (is_gkg, error)."""
     try:
-        load_result = load_dataset(
+        load_res = load_dataset(
             io.BytesIO(raw_bytes),
-            filename=uploaded_file.name,
+            filename=filename,
             dataset_format=dataset_format,
         )
+        schema_hint = load_res.metadata.get("schema_hint")
+        effective_format = dataset_format or ("gkg_2_1" if schema_hint == "gkg_2_1" else None)
+        schema_res = detect_schema(load_res.df.columns, dataset_format=effective_format)
+        return schema_res.schema_type == "gkg_2_1", None
     except DataIngestionError as exc:
-        st.error(f"Failed to load '{uploaded_file.name}': {exc}")
+        return False, str(exc)
+
+
+def _render_upload_and_process_tab(
+    dataset_format: str | None,
+    preview_rows: int,
+) -> None:
+    """Render the unified Upload & Process workflow supporting single or multiple files."""
+    st.subheader("Upload & Process Datasets")
+    uploaded_files = st.file_uploader(
+        "Upload one or more GDELT GKG 2.1 files (.zip, .gz, .tsv, .gkg) or generic datasets (.csv, .json, .jsonl)",
+        type=["csv", "tsv", "gkg", "txt", "json", "jsonl", "zip", "gz"],
+        accept_multiple_files=True,
+    )
+
+    if not uploaded_files:
+        st.info(
+            "Upload one or more GDELT GKG 2.1 archives or CSV/JSON/JSONL files to validate records, "
+            "save deduplicated Parquet datasets, and explore insights in the Analytics Dashboard."
+        )
         return
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Detected Format", load_result.file_format.upper())
-    col2.metric("Encoding", load_result.encoding)
-    col3.metric("Raw Records", f"{load_result.raw_record_count:,}")
-    col4.metric("Malformed at Load", f"{len(load_result.malformed_records):,}")
+    file_entries = [(uf.name, uf.getvalue()) for uf in uploaded_files]
+    selection_signature = tuple((name, len(data), hashlib.md5(data).hexdigest()[:8]) for name, data in file_entries)
+    signature_key = (selection_signature, dataset_format)
+    if st.session_state.get("last_upload_signature") != signature_key:
+        st.session_state["last_upload_signature"] = signature_key
+        st.session_state.pop("upload_processing_outcome", None)
 
-    compression = load_result.metadata.get("compression")
-    if compression:
-        st.caption(
-            f"Decompressed `{compression}` archive -> inner file `{load_result.metadata.get('inner_filename')}`"
-        )
-
-    if load_result.warnings:
-        for warning in load_result.warnings:
-            st.warning(warning)
-
-    with st.expander("Preview Raw Dataset", expanded=True):
-        if load_result.df.empty:
-            st.warning("The dataset contains 0 rows.")
-        else:
-            st.dataframe(load_result.df.head(preview_rows), use_container_width=True)
-
-    # 2. Schema Detection
-    schema_hint = load_result.metadata.get("schema_hint")
-    effective_format = dataset_format or (
-        "gkg_2_1" if schema_hint == "gkg_2_1" else None
+    st.caption(f"Selected {len(file_entries)} file(s) ready for inspection and processing.")
+    selected_table = pd.DataFrame(
+        [
+            {
+                "Filename": name,
+                "Size (KB)": round(len(data) / 1024.0, 2),
+                "Extension": "".join(Path(name).suffixes) or "(none)",
+            }
+            for name, data in file_entries
+        ]
     )
-    schema_result = detect_schema(load_result.df.columns, dataset_format=effective_format)
+    st.dataframe(selected_table, use_container_width=True, hide_index=True)
 
-    st.subheader(f"Detected Schema ({schema_result.schema_type})")
-    expected_fields = (
-        GKG_21_COLUMNS if schema_result.schema_type == "gkg_2_1" else STANDARD_SCHEMA_FIELDS
-    )
-    schema_rows = [
-        {
-            "Target Field": field_name,
-            "Source Column": schema_result.reverse_mapping.get(field_name, "— (missing)"),
-            "Status": "Mapped" if field_name in schema_result.reverse_mapping else "Missing",
-        }
-        for field_name in expected_fields
-    ]
-    st.dataframe(pd.DataFrame(schema_rows), use_container_width=True, hide_index=True)
-
-    if schema_result.unmapped_columns:
-        st.caption(
-            f"Preserved extra columns: {', '.join(schema_result.unmapped_columns)}"
-        )
-    if schema_result.ambiguous_mappings:
-        st.warning(f"Ambiguous column mappings detected: {schema_result.ambiguous_mappings}")
-    if schema_result.errors:
-        for err in schema_result.errors:
-            st.error(err)
-
-    # 3. Validation Preview
-    validation_report = validate_dataset(load_result.df, schema_result)
-    st.subheader("Validation Results")
-
-    v1, v2, v3, v4, v5 = st.columns(5)
-    v1.metric("Total Records", f"{validation_report.total_records:,}")
-    v2.metric("Valid Records", f"{validation_report.valid_records:,}")
-    v3.metric("Invalid Records", f"{validation_report.invalid_records:,}")
-    v4.metric("Duplicate Records", f"{validation_report.duplicate_records:,}")
-    v5.metric("Outliers (Retained)", f"{validation_report.outlier_records_count:,}")
-
-    with st.expander("View Validation Report Details"):
-        st.code(validation_report.format_report(), language="text")
-
-    if not validation_report.rejected_df.empty:
-        with st.expander(
-            f"Inspect Rejected / Duplicate Records ({len(validation_report.rejected_df):,})"
-        ):
-            st.dataframe(
-                validation_report.rejected_df.head(preview_rows),
-                use_container_width=True,
-            )
-
-    # 4. Run ETL Pipeline
-    st.divider()
-    st.subheader("ETL Execution")
-
-    if st.button("Run ETL Pipeline", type="primary"):
-        with st.spinner("Running Extract, Transform, and Load pipeline..."):
-            etl_result = run_etl(
-                io.BytesIO(raw_bytes),
-                output_directory=DATA_OUTPUT_DIR,
-                filename=uploaded_file.name,
+    single_load_result = None
+    single_schema_result = None
+    if len(file_entries) == 1:
+        single_name, single_bytes = file_entries[0]
+        try:
+            single_load_result = load_dataset(
+                io.BytesIO(single_bytes),
+                filename=single_name,
                 dataset_format=dataset_format,
-                save_raw=save_raw_copy,
             )
-            st.session_state["etl_result"] = etl_result
+        except DataIngestionError as exc:
+            st.error(f"Failed to load '{single_name}': {exc}")
+            return
 
-    etl_result: ETLResult | None = st.session_state.get("etl_result")
-    if etl_result is not None:
-        if etl_result.status == "failed":
-            st.error(f"ETL failed (Run ID: {etl_result.run_id})")
-        elif etl_result.status == "partial_success":
-            st.warning(
-                f"ETL completed with warnings/rejections (Run ID: {etl_result.run_id})"
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Detected Format", single_load_result.file_format.upper())
+        col2.metric("Encoding", single_load_result.encoding)
+        col3.metric("Raw Records", f"{single_load_result.raw_record_count:,}")
+        col4.metric("Malformed at Load", f"{len(single_load_result.malformed_records):,}")
+
+        compression = single_load_result.metadata.get("compression")
+        if compression:
+            st.caption(
+                f"Decompressed `{compression}` archive -> inner file `{single_load_result.metadata.get('inner_filename')}`"
+            )
+
+        if single_load_result.warnings:
+            for warning in single_load_result.warnings:
+                st.warning(warning)
+
+        with st.expander("Preview Raw Dataset", expanded=True):
+            if single_load_result.df.empty:
+                st.warning("The dataset contains 0 rows.")
+            else:
+                st.dataframe(single_load_result.df.head(preview_rows), use_container_width=True)
+
+        schema_hint = single_load_result.metadata.get("schema_hint")
+        effective_format = dataset_format or ("gkg_2_1" if schema_hint == "gkg_2_1" else None)
+        single_schema_result = detect_schema(single_load_result.df.columns, dataset_format=effective_format)
+
+        with st.expander(f"Detected Schema ({single_schema_result.schema_type}) & Validation Preview"):
+            expected_fields = (
+                GKG_21_COLUMNS if single_schema_result.schema_type == "gkg_2_1" else STANDARD_SCHEMA_FIELDS
+            )
+            schema_rows = [
+                {
+                    "Target Field": field_name,
+                    "Source Column": single_schema_result.reverse_mapping.get(field_name, "— (missing)"),
+                    "Status": "Mapped" if field_name in single_schema_result.reverse_mapping else "Missing",
+                }
+                for field_name in expected_fields
+            ]
+            st.dataframe(pd.DataFrame(schema_rows), use_container_width=True, hide_index=True)
+
+            if single_schema_result.unmapped_columns:
+                st.caption(
+                    f"Preserved extra columns: {', '.join(single_schema_result.unmapped_columns)}"
+                )
+            if single_schema_result.ambiguous_mappings:
+                st.warning(f"Ambiguous column mappings detected: {single_schema_result.ambiguous_mappings}")
+            if single_schema_result.errors:
+                for err in single_schema_result.errors:
+                    st.error(err)
+
+            validation_report = validate_dataset(single_load_result.df, single_schema_result)
+            v1, v2, v3, v4, v5 = st.columns(5)
+            v1.metric("Total Records", f"{validation_report.total_records:,}")
+            v2.metric("Valid Records", f"{validation_report.valid_records:,}")
+            v3.metric("Invalid Records", f"{validation_report.invalid_records:,}")
+            v4.metric("Duplicate Records", f"{validation_report.duplicate_records:,}")
+            v5.metric("Outliers (Retained)", f"{validation_report.outlier_records_count:,}")
+            st.code(validation_report.format_report(), language="text")
+
+            if not validation_report.rejected_df.empty:
+                st.dataframe(
+                    validation_report.rejected_df.head(preview_rows),
+                    use_container_width=True,
+                )
+
+    st.divider()
+    if st.button("Process Uploaded Data", type="primary"):
+        dirs = ensure_storage_dirs(DATA_OUTPUT_DIR)
+        gkg_items: list[tuple[str, Path]] = []
+        generic_items: list[tuple[str, bytes]] = []
+        load_errors: list[dict[str, Any]] = []
+
+        with st.spinner(f"Validating and processing {len(file_entries)} uploaded file(s)..."):
+            for fname, fbytes in file_entries:
+                if len(file_entries) == 1 and single_schema_result is not None:
+                    is_gkg = single_schema_result.schema_type == "gkg_2_1"
+                    detect_err = None
+                else:
+                    is_gkg, detect_err = _is_gkg_upload(fname, fbytes, dataset_format)
+
+                if detect_err is not None:
+                    load_errors.append(
+                        {
+                            "Filename": fname,
+                            "Format": "unknown",
+                            "Batch / Run ID": "—",
+                            "Status": "failed",
+                            "Raw Records": 0,
+                            "Processed Records": 0,
+                            "Invalid": 0,
+                            "Duplicates Removed": 0,
+                            "Notes": detect_err,
+                        }
+                    )
+                    continue
+
+                if is_gkg:
+                    saved_path = _save_uploaded_raw_file(dirs["raw"], fname, fbytes)
+                    gkg_items.append((fname, saved_path))
+                else:
+                    generic_items.append((fname, fbytes))
+
+            batch_results: list[tuple[str, BatchIngestionResult]] = []
+            if gkg_items:
+                if len(gkg_items) == 1:
+                    fname, saved_path = gkg_items[0]
+                    batch_results.append((fname, ingest_gkg_batch(saved_path, output_directory=DATA_OUTPUT_DIR)))
+                else:
+                    name_by_path = {str(p): fname for fname, p in gkg_items}
+                    summary = ingest_gkg_batches(
+                        [p for _, p in gkg_items],
+                        output_directory=DATA_OUTPUT_DIR,
+                    )
+                    for bres in summary.results:
+                        orig_name = name_by_path.get(str(bres.source_file), Path(bres.source_file).name)
+                        batch_results.append((orig_name, bres))
+
+            generic_results: list[tuple[str, ETLResult]] = []
+            for fname, fbytes in generic_items:
+                etl_res = run_etl(
+                    io.BytesIO(fbytes),
+                    output_directory=DATA_OUTPUT_DIR,
+                    filename=fname,
+                    dataset_format=dataset_format,
+                    save_raw=True,
+                )
+                generic_results.append((fname, etl_res))
+
+            st.session_state["upload_processing_outcome"] = {
+                "batch_results": batch_results,
+                "generic_results": generic_results,
+                "load_errors": load_errors,
+            }
+
+    outcome: dict[str, Any] | None = st.session_state.get("upload_processing_outcome")
+    if outcome is not None:
+        batch_results = outcome["batch_results"]
+        generic_results = outcome["generic_results"]
+        load_errors = outcome["load_errors"]
+
+        rows_summary: list[dict[str, Any]] = []
+        processed_files = 0
+        skipped_files = 0
+        failed_files = len(load_errors)
+        records_written = 0
+        dups_removed = 0
+
+        for fname, bres in batch_results:
+            if bres.status in ("success", "partial_success"):
+                processed_files += 1
+                records_written += bres.processed_count
+            elif bres.status == "skipped_existing":
+                skipped_files += 1
+            else:
+                failed_files += 1
+            dups_removed += bres.within_batch_duplicates + bres.cross_batch_duplicates
+            note = (
+                "Already processed previously (skipped idempotently)."
+                if bres.status == "skipped_existing"
+                else ("; ".join(bres.errors) if bres.errors else "Processed cleanly.")
+            )
+            rows_summary.append(
+                {
+                    "Filename": fname,
+                    "Format": "GKG 2.1",
+                    "Batch / Run ID": bres.batch_id,
+                    "Status": bres.status,
+                    "Raw Records": bres.raw_record_count,
+                    "Processed Records": bres.processed_count,
+                    "Invalid": bres.invalid_count,
+                    "Duplicates Removed": bres.within_batch_duplicates + bres.cross_batch_duplicates,
+                    "Notes": note,
+                }
+            )
+
+        for fname, eres in generic_results:
+            if eres.status in ("success", "partial_success"):
+                processed_files += 1
+                records_written += eres.processed_count
+            else:
+                failed_files += 1
+            dups_removed += eres.duplicate_count
+            rows_summary.append(
+                {
+                    "Filename": fname,
+                    "Format": eres.schema_type,
+                    "Batch / Run ID": eres.run_id,
+                    "Status": eres.status,
+                    "Raw Records": eres.loaded_count,
+                    "Processed Records": eres.processed_count,
+                    "Invalid": eres.invalid_count,
+                    "Duplicates Removed": eres.duplicate_count,
+                    "Notes": "; ".join(eres.errors) if eres.errors else "Processed cleanly.",
+                }
+            )
+
+        rows_summary.extend(load_errors)
+
+        if failed_files > 0 and processed_files == 0 and skipped_files == 0:
+            st.error("Processing failed for all uploaded files.")
+        elif failed_files > 0:
+            st.warning("Processing completed with one or more errors.")
+        elif skipped_files > 0 and processed_files == 0:
+            st.info("Uploaded batch(es) were already processed previously; existing Parquet data preserved.")
+        else:
+            st.success("Uploaded dataset(s) processed and saved to Parquet. Explore results in the Analytics Dashboard tab.")
+
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Processed", f"{processed_files:,}")
+        m2.metric("Skipped (Existing)", f"{skipped_files:,}")
+        m3.metric("Failed", f"{failed_files:,}")
+        m4.metric("Unique Records Written", f"{records_written:,}")
+        m5.metric("Duplicates Removed", f"{dups_removed:,}")
+
+        st.dataframe(pd.DataFrame(rows_summary), use_container_width=True, hide_index=True)
+
+        # Download & report details (Parquet, TXT/JSON reports, Rejected CSV when present)
+        if len(batch_results) == 1 and not generic_results and not load_errors:
+            _, bres = batch_results[0]
+            if bres.report_path and bres.report_path.exists():
+                with st.expander("View Processing Report"):
+                    st.code(bres.report_path.read_text(encoding="utf-8"), language="text")
+            _render_file_output_downloads(
+                parquet_path=bres.parquet_path,
+                txt_report_path=bres.report_path,
+                json_report_path=bres.report_json_path,
+                rejected_path=bres.rejected_path,
+                key_prefix=f"dl_single_batch_{bres.run_id}",
+            )
+        elif len(generic_results) == 1 and not batch_results and not load_errors:
+            _, eres = generic_results[0]
+            with st.expander("View ETL Processing Summary & Paths", expanded=True):
+                st.code(eres.format_summary(), language="text")
+            if eres.processed_df is not None and not eres.processed_df.empty:
+                st.subheader("Processed Output Preview")
+                st.dataframe(eres.processed_df.head(preview_rows), use_container_width=True)
+            _render_file_output_downloads(
+                parquet_path=eres.output_path,
+                txt_report_path=eres.report_path,
+                json_report_path=eres.report_json_path,
+                rejected_path=eres.rejected_path,
+                key_prefix=f"dl_single_generic_{eres.run_id}",
             )
         else:
-            st.success(f"ETL completed successfully (Run ID: {etl_result.run_id})")
-
-        s1, s2, s3, s4, s5 = st.columns(5)
-        s1.metric("Loaded", f"{etl_result.loaded_count:,}")
-        s2.metric("Processed", f"{etl_result.processed_count:,}")
-        s3.metric("Invalid", f"{etl_result.invalid_count:,}")
-        s4.metric("Duplicates", f"{etl_result.duplicate_count:,}")
-        s5.metric("Outliers (Retained)", f"{etl_result.outlier_count:,}")
-
-        with st.expander("View ETL Processing Summary & Paths", expanded=True):
-            st.code(etl_result.format_summary(), language="text")
-
-        if etl_result.processed_df is not None and not etl_result.processed_df.empty:
-            st.subheader("Processed Output Preview")
-            preview_df = etl_result.processed_df.head(preview_rows)
-            if etl_result.schema_type == "gkg_2_1":
-                view_choice = st.radio(
-                    "Columns to inspect",
-                    options=[
-                        "All Columns",
-                        "Parsed & Numeric GKG Fields",
-                        "Original 27 GKG Columns",
-                    ],
-                    horizontal=True,
+            st.markdown("#### Generated Output Downloads")
+            for idx, (fname, bres) in enumerate(batch_results):
+                st.markdown(f"**{fname}** (`{bres.batch_id}` — `{bres.status}`)")
+                if bres.report_path and bres.report_path.exists():
+                    with st.expander(f"View Report — {fname}"):
+                        st.code(bres.report_path.read_text(encoding="utf-8"), language="text")
+                _render_file_output_downloads(
+                    parquet_path=bres.parquet_path,
+                    txt_report_path=bres.report_path,
+                    json_report_path=bres.report_json_path,
+                    rejected_path=bres.rejected_path,
+                    key_prefix=f"dl_multi_batch_{idx}_{bres.run_id}",
                 )
-                if view_choice == "Original 27 GKG Columns":
-                    cols = [c for c in GKG_21_COLUMNS if c in preview_df.columns]
-                    preview_df = preview_df[cols]
-                elif view_choice == "Parsed & Numeric GKG Fields":
-                    cols = ["GKGRECORDID"] + [
-                        c for c in preview_df.columns if c not in GKG_21_COLUMNS
-                    ]
-                    preview_df = preview_df[cols]
-
-            st.dataframe(preview_df, use_container_width=True)
-
-            dl_col1, dl_col2, dl_col3 = st.columns(3)
-            if etl_result.output_path and etl_result.output_path.exists():
-                dl_col1.download_button(
-                    label="Download Processed Parquet",
-                    data=etl_result.output_path.read_bytes(),
-                    file_name=etl_result.output_path.name,
-                    mime="application/octet-stream",
-                )
-            if etl_result.report_path and etl_result.report_path.exists():
-                dl_col2.download_button(
-                    label="Download ETL Report (.txt)",
-                    data=etl_result.report_path.read_text(encoding="utf-8"),
-                    file_name=etl_result.report_path.name,
-                    mime="text/plain",
-                )
-            if etl_result.rejected_path and etl_result.rejected_path.exists():
-                dl_col3.download_button(
-                    label="Download Rejected Records (.csv)",
-                    data=etl_result.rejected_path.read_bytes(),
-                    file_name=etl_result.rejected_path.name,
-                    mime="text/csv",
+            for idx, (fname, eres) in enumerate(generic_results):
+                st.markdown(f"**{fname}** (`{eres.run_id}` — `{eres.status}`)")
+                with st.expander(f"View Report — {fname}"):
+                    st.code(eres.format_summary(), language="text")
+                _render_file_output_downloads(
+                    parquet_path=eres.output_path,
+                    txt_report_path=eres.report_path,
+                    json_report_path=eres.report_json_path,
+                    rejected_path=eres.rejected_path,
+                    key_prefix=f"dl_multi_generic_{idx}_{eres.run_id}",
                 )
 
 
-def _render_phase2_analytics_tab() -> None:
-    """Render the focused Exploratory Data Analytics tab (single or combined historical batches)."""
-    st.subheader("Exploratory Data Analytics")
+def _render_analytics_dashboard_tab() -> None:
+    """Render the Analytics Dashboard reading processed Parquet data directly."""
+    st.subheader("Analytics Dashboard")
     st.caption(
-        "Reads processed Parquet batches directly from `data/processed/` without re-running ETL."
+        "Reads processed Parquet datasets from `data/processed/` without re-running ETL."
     )
 
     batches_table = list_processed_batches(DATA_OUTPUT_DIR, include_standalone=True)
@@ -260,20 +491,21 @@ def _render_phase2_analytics_tab() -> None:
 
     if not all_parquet_files and batches_table.empty:
         st.info(
-            "No processed Parquet datasets found in `data/processed/`. "
-            "Run Phase 1 ETL or Phase 3 Batch Ingestion first."
+            "No processed datasets found yet. Go to **Upload & Process** to upload and process a file."
         )
         return
 
-    scope_options = ["Single Processed Parquet"]
-    if not batches_table.empty:
-        scope_options.append("Combined Historical Batches")
+    scope_options = (
+        ["Combined Historical Dataset", "Single Dataset"]
+        if not batches_table.empty
+        else ["Single Dataset"]
+    )
 
     dataset_scope = st.radio(
         "Dataset Scope",
         options=scope_options,
         horizontal=True,
-        key="phase2_dataset_scope",
+        key="analytics_dataset_scope",
     )
 
     ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([3, 1, 1])
@@ -292,25 +524,35 @@ def _render_phase2_analytics_tab() -> None:
     pub_start_filter: str = ""
     pub_end_filter: str = ""
 
-    if dataset_scope == "Single Processed Parquet":
+    if dataset_scope == "Single Dataset":
         file_options = {p.name: p for p in all_parquet_files}
         selected_name = ctrl_col1.selectbox(
-            "Select Processed Parquet Dataset",
+            "Select Processed Dataset",
             options=list(file_options.keys()),
         )
         selected_path = file_options[selected_name]
         run_key = ("single", str(selected_path), top_n, freq_code)
     else:
-        include_standalone_in_combined = ctrl_col1.checkbox(
-            "Include standalone processed Parquet files alongside batch Parquets",
-            value=True,
-            key="phase2_include_standalone",
-        )
-        f_col1, f_col2, f_col3, f_col4 = st.columns(4)
-        batch_start_filter = f_col1.text_input("Batch Start (UTC, optional)", value="")
-        batch_end_filter = f_col2.text_input("Batch End (UTC, optional)", value="")
-        pub_start_filter = f_col3.text_input("Publication Start (optional)", value="")
-        pub_end_filter = f_col4.text_input("Publication End (optional)", value="")
+        ctrl_col1.caption("Combines all uploaded and processed datasets with cross-batch deduplication.")
+        with st.expander("Optional Time Range Filters"):
+            f_col1, f_col2, f_col3, f_col4 = st.columns(4)
+            batch_start_filter = f_col1.text_input("Batch Start (UTC, optional)", value="")
+            batch_end_filter = f_col2.text_input("Batch End (UTC, optional)", value="")
+            pub_start_filter = f_col3.text_input(
+                "V2.1DATE Start (optional)",
+                value="",
+                help="Inclusive filter on GDELT Document/Update Timestamp (V2.1DATE, stored naive; aware inputs normalize to UTC).",
+            )
+            pub_end_filter = f_col4.text_input(
+                "V2.1DATE End (optional)",
+                value="",
+                help="Inclusive filter on GDELT Document/Update Timestamp (V2.1DATE, stored naive; aware inputs normalize to UTC).",
+            )
+            include_standalone_in_combined = st.checkbox(
+                "Include standalone processed files alongside batch uploads",
+                value=True,
+                key="analytics_include_standalone",
+            )
         run_key = (
             "combined",
             include_standalone_in_combined,
@@ -325,7 +567,7 @@ def _render_phase2_analytics_tab() -> None:
     if st.button("Generate Analytical Summary", type="primary"):
         with st.spinner("Computing exploratory analytics..."):
             combine_info: dict[str, Any] | None = None
-            if dataset_scope == "Single Processed Parquet" and selected_path is not None:
+            if dataset_scope == "Single Dataset" and selected_path is not None:
                 df_processed = load_processed_parquet(selected_path)
             else:
                 df_processed, combine_info = load_combined_batches(
@@ -377,49 +619,37 @@ def _render_phase2_analytics_tab() -> None:
     latest_pub = overview["latest_publication_date"]
     earliest_batch = overview["earliest_batch_date"]
     latest_batch = overview["latest_batch_date"]
+    eq_comparable = overview.get("v21date_batch_comparable_records", 0)
+    eq_matched = overview.get("v21date_equals_batch_records", 0)
+    eq_pct = overview.get("v21date_equals_batch_pct")
+    eq_summary = (
+        f" | `V2.1DATE == GKG Batch Timestamp`: {eq_pct:.1f}% ({eq_matched:,}/{eq_comparable:,})"
+        if eq_comparable > 0 and eq_pct is not None
+        else ""
+    )
     st.caption(
         f"Schema: `{overview['schema_type']}` | "
-        f"Batch coverage (UTC): {earliest_batch if earliest_batch is not None else 'N/A'} to "
+        f"Batch coverage (UTC, from `GKGRECORDID`): {earliest_batch if earliest_batch is not None else 'N/A'} to "
         f"{latest_batch if latest_batch is not None else 'N/A'} "
         f"({overview['unique_batch_timestamps_count']:,} distinct batch timestamp(s)) | "
-        f"Publication coverage ({overview['date_column_used'] or 'none'}): "
+        f"GDELT Document/Update Timestamp (`V2.1DATE` via `{overview['date_column_used'] or 'none'}`): "
         f"{earliest_pub if earliest_pub is not None else 'N/A'} to "
         f"{latest_pub if latest_pub is not None else 'N/A'} "
-        f"({overview['unique_timestamps_count']:,} distinct publication timestamp(s)) | "
+        f"({overview['unique_timestamps_count']:,} distinct timestamp(s)){eq_summary} | "
         f"Total unique entities: {overview['total_unique_entities']:,}"
     )
 
-    # 2. Temporal Analysis (Publication-time + Batch-time)
+    # 2. Temporal Analysis (GKG Batch Time & GDELT Document/Update Timestamp)
     st.markdown("### 2. Temporal Analysis")
     time_res = analysis["time_trends"]
-    pub_tab, batch_tab = st.tabs(["Publication-Time Analysis", "Batch-Time Analysis"])
+    st.caption(
+        "Timestamp semantics note: `GKGRECORDID[:14]` records GDELT's 15-minute batch update timestamp (UTC). "
+        "`V2.1DATE` is labeled **GDELT Document/Update Timestamp (V2.1DATE)**—in the five audited Web-feed batches "
+        "it matched the GKG batch timestamp on 100% of records, so it should not be interpreted as the original "
+        "article's newsroom publication time (other GDELT collections may behave differently)."
+    )
 
-    with pub_tab:
-        if time_res["is_single_timestamp_batch"]:
-            batch_row = time_res["batches"].iloc[0]
-            p1, p2, p3 = st.columns(3)
-            p1.metric("Publication Timestamp", str(batch_row["timestamp"]))
-            p2.metric("Record Count", f"{int(batch_row['record_count']):,}")
-            p3.metric("Distinct Publishers", f"{int(batch_row['unique_sources']):,}")
-            st.info(time_res["note"])
-            st.dataframe(time_res["batches"], use_container_width=True, hide_index=True)
-        else:
-            freq_map = {"D": "daily", "W": "weekly", "M": "monthly"}
-            trend_df = time_res[freq_map.get(freq_code, "daily")]
-            if not trend_df.empty:
-                fig_time = px.bar(
-                    trend_df,
-                    x="period",
-                    y="article_count",
-                    title=f"Source Publication Volume ({freq_label})",
-                    labels={"period": "Publication Period", "article_count": "Records"},
-                )
-                st.plotly_chart(fig_time, use_container_width=True)
-                st.dataframe(trend_df, use_container_width=True, hide_index=True)
-            else:
-                st.warning(time_res["note"] or "No valid publication timestamps available.")
-
-    with batch_tab:
+    def _render_batch_time_view() -> None:
         if time_res["is_single_batch_timestamp"]:
             b_row = time_res["batch_timeline"].iloc[0]
             bt1, bt2, bt3 = st.columns(3)
@@ -438,13 +668,74 @@ def _render_phase2_analytics_tab() -> None:
                 time_res["batch_timeline"],
                 x="batch_timestamp_utc",
                 y="record_count",
-                title="Records per GDELT 15-Minute Batch (UTC)",
+                title="Records per GDELT 15-Minute Update Batch (UTC)",
                 labels={"batch_timestamp_utc": "Batch Timestamp (UTC)", "record_count": "Records"},
             )
             st.plotly_chart(fig_batch, use_container_width=True)
             st.dataframe(time_res["batch_timeline"], use_container_width=True, hide_index=True)
         else:
             st.warning(time_res["batch_note"] or "No GKG batch timestamps available.")
+
+    def _render_v21_date_view() -> None:
+        if time_res["is_single_timestamp_batch"]:
+            batch_row = time_res["batches"].iloc[0]
+            p1, p2, p3 = st.columns(3)
+            p1.metric("GDELT Document/Update Timestamp (V2.1DATE)", str(batch_row["timestamp"]))
+            p2.metric("Record Count", f"{int(batch_row['record_count']):,}")
+            p3.metric("Distinct Publishers", f"{int(batch_row['unique_sources']):,}")
+            st.info(time_res["note"])
+            st.dataframe(time_res["batches"], use_container_width=True, hide_index=True)
+        else:
+            freq_map = {"D": "daily", "W": "weekly", "M": "monthly"}
+            trend_df = time_res[freq_map.get(freq_code, "daily")]
+            if len(trend_df) > 1:
+                fig_time = px.bar(
+                    trend_df,
+                    x="period",
+                    y="article_count",
+                    title=f"GDELT Document/Update Volume by V2.1DATE ({freq_label})",
+                    labels={"period": "V2.1DATE Period", "article_count": "Records"},
+                )
+                st.plotly_chart(fig_time, use_container_width=True)
+                st.dataframe(trend_df, use_container_width=True, hide_index=True)
+            elif len(trend_df) == 1:
+                single_period = str(trend_df["period"].iloc[0])
+                single_count = int(trend_df["article_count"].iloc[0])
+                st.info(
+                    f"All {single_count:,} dated records fall within a single {freq_label} bucket "
+                    f"({single_period}), spanning {len(time_res['batches']):,} distinct V2.1DATE "
+                    "timestamp(s). A multi-period trend chart is withheld until data covers multiple "
+                    f"{freq_label.split(' ')[0].lower()} periods."
+                )
+                batches_pub_df = time_res["batches"]
+                if not batches_pub_df.empty:
+                    fig_pub_ts = px.bar(
+                        batches_pub_df,
+                        x="timestamp",
+                        y="record_count",
+                        title="Records by Distinct GDELT Document/Update Timestamp (V2.1DATE)",
+                        labels={"timestamp": "V2.1DATE Timestamp", "record_count": "Records"},
+                    )
+                    st.plotly_chart(fig_pub_ts, use_container_width=True)
+                    st.dataframe(batches_pub_df, use_container_width=True, hide_index=True)
+            else:
+                st.warning(time_res["note"] or "No valid V2.1DATE timestamps available.")
+
+    if time_res.get("v21date_matches_batch_all"):
+        st.info(
+            f"In this dataset, GDELT Document/Update Timestamp (V2.1DATE) matches the GKG batch timestamp "
+            f"(GKGRECORDID prefix) on 100% ({eq_matched:,}/{eq_comparable:,}) of comparable records. "
+            "Batch-Time Analysis is shown below instead of presenting V2.1DATE as an independent article publication clock."
+        )
+        _render_batch_time_view()
+    else:
+        v21_tab, batch_tab = st.tabs(
+            ["GDELT Document/Update Timestamp (V2.1DATE)", "Batch-Time Analysis (UTC)"]
+        )
+        with v21_tab:
+            _render_v21_date_view()
+        with batch_tab:
+            _render_batch_time_view()
 
     # 3. Theme Exploration
     st.markdown("### 3. Theme Exploration")
@@ -581,16 +872,15 @@ def _render_phase2_analytics_tab() -> None:
         st.dataframe(matching_ent_df, use_container_width=True, hide_index=True)
 
 
-def _render_phase3_batch_management_tab() -> None:
-    """Render Phase 3 Multi-Batch Inventory, Ingestion History, and Opt-in Downloader UI."""
-    st.subheader("Multi-Batch Ingestion, History & Downloader")
+def _render_data_history_tab() -> None:
+    """Render processed upload inventory and ETL report inspection."""
+    st.subheader("Data History & Processing Reports")
     dirs = ensure_storage_dirs(DATA_OUTPUT_DIR)
 
-    # 1. Processed Batch Status & History
-    st.markdown("### 1. Processed Batches & Ingestion History")
+    st.markdown("### 1. Processed Datasets & Upload History")
     batches_df = list_processed_batches(DATA_OUTPUT_DIR, include_standalone=True)
     if batches_df.empty:
-        st.info("No processed batches or standalone Parquet datasets recorded yet.")
+        st.info("No processed datasets or uploaded batches recorded yet.")
     else:
         display_cols = [
             c
@@ -610,117 +900,45 @@ def _render_phase3_batch_management_tab() -> None:
         ]
         st.dataframe(batches_df[display_cols], use_container_width=True, hide_index=True)
 
-    # 2. Raw Batch Processing Controls (manual click only)
-    st.markdown("### 2. Process Local Raw GKG Batches")
-    raw_batches = discover_raw_gkg_batches(dirs["raw"], downloaded_only=True)
-    st.caption(
-        f"Discovered {len(raw_batches)} raw GDELT batch archive(s) matching `<YYYYMMDDHHMMSS>.gkg.csv.zip` in `{dirs['raw']}`."
-    )
-    if raw_batches:
-        p_col1, p_col2 = st.columns(2)
-        retry_failed_opt = p_col1.checkbox("Retry previously failed batches", value=True)
-        force_reprocess_opt = p_col2.checkbox("Force reprocess already-completed batches", value=False)
-        if st.button("Process Discovered Raw Batches", type="primary"):
-            with st.spinner(f"Processing {len(raw_batches)} batch(es) with cross-batch deduplication..."):
-                summary = ingest_gkg_batches(
-                    raw_batches,
-                    output_directory=DATA_OUTPUT_DIR,
-                    force=force_reprocess_opt,
-                    retry_failed=retry_failed_opt,
-                )
-                st.session_state["phase3_batch_summary"] = summary
-
-    batch_summary = st.session_state.get("phase3_batch_summary")
-    if batch_summary is not None:
-        bs1, bs2, bs3, bs4, bs5 = st.columns(5)
-        bs1.metric("Processed", f"{batch_summary.processed_batches:,}")
-        bs2.metric("Skipped (Existing)", f"{batch_summary.skipped_batches:,}")
-        bs3.metric("Failed", f"{batch_summary.failed_batches:,}")
-        bs4.metric("Unique Records Written", f"{batch_summary.total_records_written:,}")
-        bs5.metric("Cross-Batch Duplicates", f"{batch_summary.total_cross_batch_duplicates:,}")
-
-    # 3. Processing & Download Reports Viewer
-    st.markdown("### 3. Processing & Download Reports")
+    st.markdown("### 2. Processing Reports")
     report_files = sorted(dirs["reports"].glob("*_report.txt"), reverse=True)
-    download_reports = sorted(dirs["reports"].glob("download_*.json"), reverse=True)
-    if report_files or download_reports:
-        r_options = {p.name: p for p in (report_files + download_reports)}
-        chosen_rep = st.selectbox("Inspect Report File", options=list(r_options.keys()))
+    if report_files:
+        r_options = {p.name: p for p in report_files}
+        chosen_rep = st.selectbox("Inspect Processing Report", options=list(r_options.keys()))
         st.code(r_options[chosen_rep].read_text(encoding="utf-8"), language="text")
     else:
-        st.caption("No processing or download reports found yet.")
-
-    # 4. Manual GDELT Manifest Downloader (never triggered automatically on startup)
-    st.markdown("### 4. Manual GDELT GKG 2.1 Downloader")
-    st.info(
-        "Downloads are strictly manual and never start automatically when the dashboard opens."
-    )
-    with st.expander("Configure & Run Manual Manifest Download"):
-        manifest_choice = st.selectbox(
-            "Manifest Source",
-            options=[
-                LASTUPDATE_URL,
-                MASTERFILELIST_URL,
-                str(Path("lastupdate.txt")),
-                str(dirs["raw"] / "masterfilelist.txt"),
-            ],
-        )
-        d_col1, d_col2, d_col3 = st.columns(3)
-        recent_n = d_col1.number_input("Recent N batches", min_value=1, max_value=100, value=1)
-        dl_start = d_col2.text_input("Start UTC (optional)", value="")
-        dl_end = d_col3.text_input("End UTC (optional)", value="")
-
-        if st.button("Download Selected GKG Batches"):
-            with st.spinner("Downloading & verifying GKG 2.1 batches..."):
-                try:
-                    dl_report = download_gkg_batches(
-                        manifest_source=manifest_choice,
-                        output_dir=DATA_OUTPUT_DIR,
-                        recent_n=int(recent_n),
-                        start_time=dl_start or None,
-                        end_time=dl_end or None,
-                    )
-                    st.success(
-                        f"Download complete: downloaded={dl_report.downloaded_count}, "
-                        f"skipped={dl_report.skipped_count}, failed={dl_report.failed_count}"
-                    )
-                    st.json(dl_report.to_dict())
-                except Exception as exc:
-                    st.error(f"Download failed: {exc}")
+        st.caption("No processing reports found yet.")
 
 
 def main() -> None:
     st.set_page_config(page_title="InsightGraph — News Data Analytics Platform", layout="wide")
 
     st.title("InsightGraph — News Data Analytics Platform")
-    st.caption(
-        "Phase 1: Ingestion & ETL | Phase 2: Exploratory Analytics | Phase 3: Multi-Batch & Longitudinal History"
-    )
+    st.caption("Upload Data → Process Data → Explore Insights")
 
-    st.sidebar.header("Ingestion Settings")
+    st.sidebar.header("Settings")
     selected_mode = st.sidebar.selectbox(
         "Dataset Format Mode",
         options=list(FORMAT_MODE_OPTIONS.keys()),
         index=0,
-        help="Choose 'GDELT GKG 2.1' for tab-separated 27-field GKG files (or leave on Auto-detect).",
+        help="Leave on Auto-detect for GDELT GKG 2.1 (.zip/.gz/.tsv/.gkg) or CSV/JSON/JSONL files.",
     )
     dataset_format = FORMAT_MODE_OPTIONS[selected_mode]
-    save_raw_copy = st.sidebar.checkbox("Preserve raw file in data/raw/", value=True)
     preview_rows = st.sidebar.slider("Preview rows", min_value=5, max_value=100, value=20)
 
-    tab_etl, tab_analytics, tab_batches = st.tabs(
+    tab_upload, tab_analytics, tab_history = st.tabs(
         [
-            "Phase 1: Ingestion & ETL",
-            "Phase 2: Exploratory Analytics & NLP",
-            "Phase 3: Multi-Batch Ingestion & History",
+            "Upload & Process",
+            "Analytics Dashboard",
+            "Data History",
         ]
     )
-    with tab_etl:
-        _render_phase1_ingestion_tab(dataset_format, save_raw_copy, preview_rows)
+    with tab_upload:
+        _render_upload_and_process_tab(dataset_format, preview_rows)
     with tab_analytics:
-        _render_phase2_analytics_tab()
-    with tab_batches:
-        _render_phase3_batch_management_tab()
+        _render_analytics_dashboard_tab()
+    with tab_history:
+        _render_data_history_tab()
 
 
 if __name__ == "__main__":
