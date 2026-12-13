@@ -278,21 +278,27 @@ def test_real_processed_gkg_parquet_dataset() -> None:
     assert not ent_matches.empty
 
 
-def test_streamlit_app_tabs_and_removed_sections() -> None:
+def test_streamlit_single_page_layout_and_removed_sections() -> None:
     from streamlit.testing.v1 import AppTest
 
     at = AppTest.from_file("app.py").run(timeout=45)
     assert not at.exception
-    tab_labels = [t.label for t in at.tabs]
-    assert "Upload & Process" in tab_labels
-    assert "Analytics Dashboard" in tab_labels
-    assert "Data History" in tab_labels
+    # No permanent sidebar, no Preview rows slider, and no separate navigation tabs
+    assert len(at.sidebar) == 0
+    assert len(at.tabs) == 0
+    assert not any(s.label == "Preview rows" for s in at.slider)
     assert not any("Download Selected GKG Batches" in b.label for b in at.button)
+
+    markdown_text = "\n".join(m.value for m in at.markdown)
+    assert "## 1. Upload Datasets" in markdown_text
+    assert "## 2. Processing Results" in markdown_text
+    assert "## 3. Analytics Dashboard" in markdown_text
+    assert "## 4. Data History" in markdown_text
 
     if not list_processed_datasets(Path("data/processed")):
         return
 
-    # Trigger "Generate Analytical Summary" in Analytics Dashboard tab
+    # Analytics Dashboard renders all five sections directly (and explicit refresh button works)
     gen_btn = next(b for b in at.button if b.label == "Generate Analytical Summary")
     gen_btn.click().run(timeout=45)
     assert not at.exception

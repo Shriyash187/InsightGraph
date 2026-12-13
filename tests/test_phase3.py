@@ -358,15 +358,24 @@ def test_longitudinal_analytics_across_multiple_batches(tmp_path: Path) -> None:
     assert empty_cov["daily"].empty
 
 
-def test_streamlit_unified_tabs_no_downloader_no_network_on_startup() -> None:
+def test_streamlit_single_page_layout_no_sidebar_no_tabs_no_network_on_startup() -> None:
     from streamlit.testing.v1 import AppTest
 
     with patch("urllib.request.urlopen") as mock_urlopen:
         at = AppTest.from_file("app.py").run(timeout=45)
         assert not at.exception
         assert mock_urlopen.call_count == 0
-    tab_labels = [t.label for t in at.tabs]
-    assert tab_labels == ["Upload & Process", "Analytics Dashboard", "Data History"]
+    assert len(at.sidebar) == 0
+    assert len(at.tabs) == 0
+    assert not any(s.label == "Preview rows" for s in at.slider)
+    markdown_text = "\n".join(m.value for m in at.markdown)
+    for heading in (
+        "## 1. Upload Datasets",
+        "## 2. Processing Results",
+        "## 3. Analytics Dashboard",
+        "## 4. Data History",
+    ):
+        assert heading in markdown_text
     assert not any("Download Selected GKG Batches" in b.label for b in at.button)
     assert not any(s.label == "Manifest Source" for s in at.selectbox)
 
@@ -421,12 +430,33 @@ def test_streamlit_upload_single_and_multiple_gkg_zips_idempotent_and_analytics(
     assert metrics_after_multi["Skipped (Existing)"] == "1"
     assert (tmp_path / "processed" / "batches" / f"gkg_{b2}.parquet").exists()
 
-    # 3. Analytics Dashboard reads the combined 2-batch historical dataset
-    [b for b in at_multi.button if b.label == "Generate Analytical Summary"][0].click().run()
+    # 3. Analytics Dashboard reads the combined 2-batch historical dataset immediately (and on refresh)
     assert not at_multi.exception
     ov_metrics = {m.label: m.value for m in at_multi.metric}
     assert ov_metrics["Total Unique Records"] == "2"
     assert ov_metrics["Processed Batches"] == "2"
+    markdown_text = "\n".join(m.value for m in at_multi.markdown)
+    for sec in (
+        "1. Dataset Overview",
+        "2. Temporal Analysis",
+        "3. Theme Exploration",
+        "4. Publisher Analysis",
+        "5. Entity Analysis",
+        "## 4. Data History",
+    ):
+        assert sec in markdown_text
+
+    # Re-uploading an already-processed batch skips it idempotently while keeping output downloads working
+    at_skip = AppTest.from_file("app.py", default_timeout=45).run()
+    at_skip.file_uploader[0].upload(f"{b1}.gkg.csv.zip", zip1_bytes, "application/zip").run()
+    [b for b in at_skip.button if b.label == "Process Uploaded Data"][0].click().run()
+    assert not at_skip.exception
+    skip_metrics = {m.label: m.value for m in at_skip.metric}
+    assert skip_metrics["Skipped (Existing)"] == "1"
+    skip_dl_labels = [w.proto.label for w in at_skip.get("download_button")]
+    assert "Download Processed Parquet" in skip_dl_labels
+    assert "Download ETL Report (.txt)" in skip_dl_labels
+    assert "Download ETL Report (.json)" in skip_dl_labels
 
 
 def test_streamlit_output_download_buttons_functional_and_missing_safe(
@@ -528,6 +558,43 @@ def test_streamlit_output_download_buttons_functional_and_missing_safe(
     assert generic_json["processed_count"] == 1
     assert pq.read_table(io.BytesIO(csv_by_label["Download Processed Parquet"]["data"])).num_rows == 1
 
+    # 2b. Single generic JSON dataset -> processes cleanly, offers downloads, and populates Analytics sections
+    json_bytes = json.dumps(
+        [
+            {
+                "title": "JSON Policy Briefing",
+                "content": "Government officials met industry leaders to review clean energy standards.",
+                "source": "jsonnews.example",
+                "published_at": "2026-12-11T11:30:00Z",
+                "category": "Policy",
+            }
+        ]
+    ).encode("utf-8")
+    json_dir = tmp_path / "json_only"
+    monkeypatch.setenv("INSIGHTGRAPH_DATA_DIR", str(json_dir))
+    at_json = AppTest.from_file("app.py", default_timeout=45).run()
+    at_json.file_uploader[0].upload("news_feed.json", json_bytes, "application/json").run()
+    captured.clear()
+    [b for b in at_json.button if b.label == "Process Uploaded Data"][0].click().run()
+    assert not at_json.exception
+    assert [w.proto.label for w in at_json.get("download_button")] == [
+        "Download Processed Parquet",
+        "Download ETL Report (.txt)",
+        "Download ETL Report (.json)",
+    ]
+    json_md = "\n".join(m.value for m in at_json.markdown)
+    for sec in (
+        "1. Dataset Overview",
+        "2. Temporal Analysis",
+        "3. Theme Exploration",
+        "4. Publisher Analysis",
+        "5. Entity Analysis",
+    ):
+        assert sec in json_md
+
+    # Restore tmp_path for subsequent checks
+    monkeypatch.setenv("INSIGHTGRAPH_DATA_DIR", str(tmp_path))
+
     # 3. Multiple GKG ZIP uploads -> per-file downloads rendered cleanly without duplicate widget keys
     b2 = "20261211141500"
     b3 = "20261211143000"
@@ -575,9 +642,10 @@ def test_streamlit_hides_duplicate_clock_when_v21date_matches_batch_and_withhold
         [b for b in at.button if b.label == "Generate Analytical Summary"][0].click().run()
         assert not at.exception
         assert mock_urlopen.call_count == 0
+        assert len(at.tabs) == 0
         assert any("matches the GKG batch timestamp" in i.value for i in at.info)
-        tab_labels = [t.label for t in at.tabs]
-        assert "GDELT Document/Update Timestamp (V2.1DATE)" not in tab_labels
+        md_same = "\n".join(m.value for m in at.markdown)
+        assert "#### GDELT Document/Update Timestamp (V2.1DATE)" not in md_same
 
     # Case B: V2.1DATE differs from batch_id across sub-day records within 1 day
     dir_diff = tmp_path / "diff_ts"
@@ -593,9 +661,10 @@ def test_streamlit_hides_duplicate_clock_when_v21date_matches_batch_and_withhold
     [r for r in at_diff.radio if r.label == "Dataset Scope"][0].set_value("Combined Historical Dataset").run()
     [b for b in at_diff.button if b.label == "Generate Analytical Summary"][0].click().run()
     assert not at_diff.exception
-    diff_tab_labels = [t.label for t in at_diff.tabs]
-    assert "GDELT Document/Update Timestamp (V2.1DATE)" in diff_tab_labels
-    assert "Batch-Time Analysis (UTC)" in diff_tab_labels
+    assert len(at_diff.tabs) == 0
+    md_diff = "\n".join(m.value for m in at_diff.markdown)
+    assert "#### GDELT Document/Update Timestamp (V2.1DATE)" in md_diff
+    assert "#### Batch-Time Analysis (UTC)" in md_diff
     assert any("fall within a single Daily (D) bucket" in i.value for i in at_diff.info)
 
 
@@ -686,6 +755,78 @@ def test_storage_columns_projection_with_pub_filter_and_standalone_batch_bound(t
         batch_end="2026-12-11",
     )
     assert list(bounded["GKGRECORDID"]) == ["20261211140000-1"]
+
+
+def test_streamlit_metric_cards_populated_with_dark_theme_css(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Metric cards in Upload Datasets & Processing Results must have populated values and readable dark-theme CSS."""
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("INSIGHTGRAPH_DATA_DIR", str(tmp_path))
+
+    bid = "20261211140000"
+    zip_bytes = _make_gkg_zip_bytes(bid, [_make_gkg_row(**{"GKGRECORDID": f"{bid}-1", "V2.1DATE": bid})])
+
+    at = AppTest.from_file("app.py", default_timeout=45).run()
+    assert not at.exception
+
+    # CSS verification: dark card surface + explicit light value & muted-light label colors
+    style_blocks = [m.value for m in at.markdown if "<style>" in m.value]
+    assert len(style_blocks) == 1
+    css = style_blocks[0]
+    assert 'div[data-testid="stMetric"]' in css
+    assert "background-color: #161E2E" in css
+    assert "background-color: #F8FAFC" not in css
+    assert 'div[data-testid="stMetricValue"]' in css and "color: #F8FAFC" in css
+    assert 'div[data-testid="stMetricLabel"]' in css and "color: #CBD5E1" in css
+
+    # Upload 1 file -> 4 Upload Datasets metric cards must carry real non-empty values
+    at.file_uploader[0].upload(f"{bid}.gkg.csv.zip", zip_bytes, "application/zip").run()
+    assert not at.exception
+    upload_metrics = {m.label: m.value for m in at.metric}
+    assert upload_metrics["Detected Format"] == "GKG_2_1"
+    assert upload_metrics["Encoding"]
+    assert upload_metrics["Raw Records"] == "1"
+    assert upload_metrics["Malformed at Load"] == "0"
+
+    # Click Process Uploaded Data -> 5 Processing Results metric cards must carry real dynamic values
+    [b for b in at.button if b.label == "Process Uploaded Data"][0].click().run()
+    assert not at.exception
+    all_metrics = {m.label: m.value for m in at.metric}
+    assert all_metrics["Processed"] == "1"
+    assert all_metrics["Skipped (Existing)"] == "0"
+    assert all_metrics["Failed"] == "0"
+    assert all_metrics["Unique Records Written"] == "1"
+    assert all_metrics["Duplicates Removed"] == "0"
+
+
+def test_load_combined_batches_handles_none_or_nan_parquet_path(tmp_path: Path) -> None:
+    """Registry entries with parquet_path=None (rendered as float NaN by pandas) must not crash load_combined_batches."""
+    from modules.storage import load_batch_registry, save_batch_registry
+
+    out_dir = tmp_path / "data"
+    dirs = ensure_storage_dirs(out_dir)
+
+    b1 = _make_gkg_row(**{"GKGRECORDID": "20261211140000-1", "V2.1DATE": "20261211140000"})
+    zp = dirs["raw"] / "20261211140000.gkg.csv.zip"
+    zp.write_bytes(_make_gkg_zip_bytes("20261211140000", [b1]))
+    assert ingest_gkg_batch(zp, output_directory=out_dir).status == "success"
+
+    # Simulate an incomplete/in-progress registry entry without a parquet_path
+    registry = load_batch_registry(dirs["metadata"])
+    registry["batches"]["20261211141500"] = {
+        "batch_id": "20261211141500",
+        "status": "in_progress",
+        "parquet_path": None,
+    }
+    save_batch_registry(registry, dirs["metadata"])
+
+    combined_df, info = load_combined_batches(out_dir)
+    assert len(combined_df) == 1
+    assert any(item["batch_id"] == "20261211141500" for item in info["skipped_missing_or_corrupt"])
+
+
 
 
 

@@ -1,4 +1,4 @@
-"""InsightGraph — Upload, Process & Analyze News Data Platform."""
+"""InsightGraph — Single-Page News Data Analytics Platform."""
 
 from __future__ import annotations
 
@@ -39,12 +39,148 @@ from modules.storage import (
 from modules.validation import validate_dataset
 
 DATA_OUTPUT_DIR = Path(os.environ.get("INSIGHTGRAPH_DATA_DIR", "data"))
+DEFAULT_PREVIEW_ROWS = 20
 
 FORMAT_MODE_OPTIONS = {
     "Auto-detect": None,
     "GDELT GKG 2.1 (Tab-Separated)": "gkg_2_1",
     "Generic News (CSV / JSON / JSONL)": "generic",
 }
+
+_PLOTLY_THEME = dict(
+    template="plotly_dark",
+    color_discrete_sequence=["#3B82F6"],
+)
+
+_PLOTLY_DARK_LAYOUT = dict(
+    margin=dict(l=16, r=16, t=44, b=24),
+    paper_bgcolor="rgba(15, 23, 42, 0.55)",
+    plot_bgcolor="rgba(15, 23, 42, 0.35)",
+)
+
+
+def _get_data_output_dir() -> Path:
+    """Resolve the active data root directory, honoring runtime environment overrides."""
+    return Path(os.environ.get("INSIGHTGRAPH_DATA_DIR", str(DATA_OUTPUT_DIR)))
+
+
+def _inject_page_styles() -> None:
+    """Apply clean, full-width visual styling and hide any sidebar chrome."""
+    st.markdown(
+        """
+        <style>
+            [data-testid="stSidebar"],
+            [data-testid="collapsedControl"] {
+                display: none !important;
+            }
+            .block-container {
+                padding-top: 1.5rem;
+                padding-bottom: 3rem;
+                max-width: 1400px;
+            }
+            .ig-hero {
+                background: linear-gradient(135deg, #0F172A 0%, #1E293B 100%);
+                color: #F8FAFC;
+                padding: 1.5rem 1.75rem;
+                border-radius: 12px;
+                margin-bottom: 1.25rem;
+                border: 1px solid rgba(148, 163, 184, 0.25);
+            }
+            .ig-hero h1 {
+                margin: 0 0 0.35rem 0;
+                font-size: 1.85rem;
+                font-weight: 700;
+                letter-spacing: -0.02em;
+                color: #FFFFFF;
+            }
+            .ig-hero p {
+                margin: 0;
+                font-size: 0.98rem;
+                color: #CBD5E1;
+            }
+            .ig-flow-strip {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 0.5rem;
+                margin-top: 0.9rem;
+            }
+            .ig-flow-step {
+                background: rgba(255, 255, 255, 0.08);
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                border-radius: 999px;
+                padding: 0.25rem 0.75rem;
+                font-size: 0.82rem;
+                color: #E2E8F0;
+                font-weight: 500;
+            }
+            div[data-testid="stMetric"] {
+                background-color: #161E2E !important;
+                border: 1px solid rgba(148, 163, 184, 0.25) !important;
+                border-radius: 10px !important;
+                padding: 0.85rem 1rem !important;
+                box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+                min-height: 5.25rem;
+                box-sizing: border-box;
+            }
+            div[data-testid="stMetricLabel"],
+            div[data-testid="stMetricLabel"] * {
+                color: #CBD5E1 !important;
+                font-size: 0.85rem !important;
+                font-weight: 500 !important;
+                opacity: 1 !important;
+            }
+            div[data-testid="stMetricValue"],
+            div[data-testid="stMetricValue"] * {
+                color: #F8FAFC !important;
+                font-weight: 700 !important;
+                overflow-wrap: anywhere;
+                opacity: 1 !important;
+            }
+            div[data-testid="stMetricDelta"],
+            div[data-testid="stMetricDelta"] * {
+                color: #94A3B8 !important;
+            }
+            @media (max-width: 900px) {
+                div[data-testid="stHorizontalBlock"] {
+                    flex-wrap: wrap !important;
+                    gap: 0.75rem !important;
+                }
+                div[data-testid="stHorizontalBlock"] > div[data-testid="column"],
+                div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {
+                    flex: 1 1 200px !important;
+                    min-width: 180px !important;
+                }
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _infer_upload_format_label(filename: str, dataset_format: str | None) -> str:
+    """Return a readable format label for selected uploaded files without mutating payloads."""
+    if dataset_format == "gkg_2_1":
+        return "GDELT GKG 2.1 (Forced)"
+    if dataset_format == "generic":
+        return "Generic News (Forced)"
+
+    lower_name = filename.lower()
+    ext = Path(lower_name).suffix
+    if ext in {".gkg", ".tsv"} or ".gkg." in lower_name:
+        return "GDELT GKG 2.1"
+    if ext == ".zip":
+        return "ZIP Archive (Auto-detect)"
+    if ext == ".gz":
+        return "Gzip Archive (Auto-detect)"
+    if ext == ".csv":
+        return "CSV (Auto-detect)"
+    if ext == ".json":
+        return "JSON"
+    if ext == ".jsonl":
+        return "JSONL"
+    if ext == ".txt":
+        return "Text"
+    return ext.lstrip(".").upper() or "Unknown"
 
 
 def _save_uploaded_raw_file(raw_dir: Path, filename: str, raw_bytes: bytes) -> Path:
@@ -152,22 +288,36 @@ def _is_gkg_upload(filename: str, raw_bytes: bytes, dataset_format: str | None) 
         return False, str(exc)
 
 
-def _render_upload_and_process_tab(
-    dataset_format: str | None,
-    preview_rows: int,
-) -> None:
-    """Render the unified Upload & Process workflow supporting single or multiple files."""
-    st.subheader("Upload & Process Datasets")
+def _render_upload_section(data_dir: Path) -> None:
+    """Render Section 1: Upload Datasets with auto-detection, optional override, and ETL trigger."""
+    st.markdown("## 1. Upload Datasets")
+    st.caption(
+        "Upload single or multiple GDELT GKG 2.1 archives (`.zip`, `.gz`, `.tsv`, `.gkg`) "
+        "or generic news datasets (`.csv`, `.json`, `.jsonl`). All rows are validated and saved locally to Parquet."
+    )
+
     uploaded_files = st.file_uploader(
         "Upload one or more GDELT GKG 2.1 files (.zip, .gz, .tsv, .gkg) or generic datasets (.csv, .json, .jsonl)",
         type=["csv", "tsv", "gkg", "txt", "json", "jsonl", "zip", "gz"],
         accept_multiple_files=True,
     )
 
+    with st.expander("Advanced Upload Options (Format Detection)", expanded=False):
+        selected_mode = st.selectbox(
+            "Dataset Format Mode",
+            options=list(FORMAT_MODE_OPTIONS.keys()),
+            index=0,
+            help=(
+                "Auto-detect works for standard GKG 2.1 (.zip/.gz/.tsv/.gkg) and CSV/JSON/JSONL files. "
+                "Override only for plain .txt GKG files or forced generic schema handling."
+            ),
+        )
+    dataset_format = FORMAT_MODE_OPTIONS[selected_mode]
+
     if not uploaded_files:
         st.info(
-            "Upload one or more GDELT GKG 2.1 archives or CSV/JSON/JSONL files to validate records, "
-            "save deduplicated Parquet datasets, and explore insights in the Analytics Dashboard."
+            "Drag and drop files above to inspect format & schema details, run validation/deduplication, "
+            "and explore the interactive analytics dashboard below."
         )
         return
 
@@ -178,11 +328,12 @@ def _render_upload_and_process_tab(
         st.session_state["last_upload_signature"] = signature_key
         st.session_state.pop("upload_processing_outcome", None)
 
-    st.caption(f"Selected {len(file_entries)} file(s) ready for inspection and processing.")
+    st.caption(f"Selected **{len(file_entries)}** file(s) ready for inspection and processing.")
     selected_table = pd.DataFrame(
         [
             {
                 "Filename": name,
+                "Detected Format": _infer_upload_format_label(name, dataset_format),
                 "Size (KB)": round(len(data) / 1024.0, 2),
                 "Extension": "".join(Path(name).suffixes) or "(none)",
             }
@@ -214,24 +365,24 @@ def _render_upload_and_process_tab(
         compression = single_load_result.metadata.get("compression")
         if compression:
             st.caption(
-                f"Decompressed `{compression}` archive -> inner file `{single_load_result.metadata.get('inner_filename')}`"
+                f"Decompressed `{compression}` archive → inner file `{single_load_result.metadata.get('inner_filename')}`"
             )
 
         if single_load_result.warnings:
             for warning in single_load_result.warnings:
                 st.warning(warning)
 
-        with st.expander("Preview Raw Dataset", expanded=True):
+        with st.expander(f"Preview Raw Dataset (First {DEFAULT_PREVIEW_ROWS} Rows)", expanded=False):
             if single_load_result.df.empty:
                 st.warning("The dataset contains 0 rows.")
             else:
-                st.dataframe(single_load_result.df.head(preview_rows), use_container_width=True)
+                st.dataframe(single_load_result.df.head(DEFAULT_PREVIEW_ROWS), use_container_width=True)
 
         schema_hint = single_load_result.metadata.get("schema_hint")
         effective_format = dataset_format or ("gkg_2_1" if schema_hint == "gkg_2_1" else None)
         single_schema_result = detect_schema(single_load_result.df.columns, dataset_format=effective_format)
 
-        with st.expander(f"Detected Schema ({single_schema_result.schema_type}) & Validation Preview"):
+        with st.expander(f"Detected Schema ({single_schema_result.schema_type}) & Validation Preview", expanded=False):
             expected_fields = (
                 GKG_21_COLUMNS if single_schema_result.schema_type == "gkg_2_1" else STANDARD_SCHEMA_FIELDS
             )
@@ -266,13 +417,12 @@ def _render_upload_and_process_tab(
 
             if not validation_report.rejected_df.empty:
                 st.dataframe(
-                    validation_report.rejected_df.head(preview_rows),
+                    validation_report.rejected_df.head(DEFAULT_PREVIEW_ROWS),
                     use_container_width=True,
                 )
 
-    st.divider()
     if st.button("Process Uploaded Data", type="primary"):
-        dirs = ensure_storage_dirs(DATA_OUTPUT_DIR)
+        dirs = ensure_storage_dirs(data_dir)
         gkg_items: list[tuple[str, Path]] = []
         generic_items: list[tuple[str, bytes]] = []
         load_errors: list[dict[str, Any]] = []
@@ -311,12 +461,12 @@ def _render_upload_and_process_tab(
             if gkg_items:
                 if len(gkg_items) == 1:
                     fname, saved_path = gkg_items[0]
-                    batch_results.append((fname, ingest_gkg_batch(saved_path, output_directory=DATA_OUTPUT_DIR)))
+                    batch_results.append((fname, ingest_gkg_batch(saved_path, output_directory=data_dir)))
                 else:
                     name_by_path = {str(p): fname for fname, p in gkg_items}
                     summary = ingest_gkg_batches(
                         [p for _, p in gkg_items],
-                        output_directory=DATA_OUTPUT_DIR,
+                        output_directory=data_dir,
                     )
                     for bres in summary.results:
                         orig_name = name_by_path.get(str(bres.source_file), Path(bres.source_file).name)
@@ -326,7 +476,7 @@ def _render_upload_and_process_tab(
             for fname, fbytes in generic_items:
                 etl_res = run_etl(
                     io.BytesIO(fbytes),
-                    output_directory=DATA_OUTPUT_DIR,
+                    output_directory=data_dir,
                     filename=fname,
                     dataset_format=dataset_format,
                     save_raw=True,
@@ -338,160 +488,182 @@ def _render_upload_and_process_tab(
                 "generic_results": generic_results,
                 "load_errors": load_errors,
             }
+            # Invalidate analytics cache so the section below refreshes immediately with the new data
+            st.session_state.pop("phase2_analysis_key", None)
+
+
+def _render_processing_results_section() -> None:
+    """Render Section 2: Processing Results, ETL metrics, reports, and file downloads."""
+    st.markdown("## 2. Processing Results")
 
     outcome: dict[str, Any] | None = st.session_state.get("upload_processing_outcome")
-    if outcome is not None:
-        batch_results = outcome["batch_results"]
-        generic_results = outcome["generic_results"]
-        load_errors = outcome["load_errors"]
+    if outcome is None:
+        st.caption("Process uploaded files above to inspect validation statistics, ETL summaries, and downloadable outputs.")
+        return
 
-        rows_summary: list[dict[str, Any]] = []
-        processed_files = 0
-        skipped_files = 0
-        failed_files = len(load_errors)
-        records_written = 0
-        dups_removed = 0
+    batch_results: list[tuple[str, BatchIngestionResult]] = outcome["batch_results"]
+    generic_results: list[tuple[str, ETLResult]] = outcome["generic_results"]
+    load_errors: list[dict[str, Any]] = outcome["load_errors"]
 
-        for fname, bres in batch_results:
-            if bres.status in ("success", "partial_success"):
-                processed_files += 1
-                records_written += bres.processed_count
-            elif bres.status == "skipped_existing":
-                skipped_files += 1
-            else:
-                failed_files += 1
-            dups_removed += bres.within_batch_duplicates + bres.cross_batch_duplicates
-            note = (
-                "Already processed previously (skipped idempotently)."
-                if bres.status == "skipped_existing"
-                else ("; ".join(bres.errors) if bres.errors else "Processed cleanly.")
-            )
-            rows_summary.append(
-                {
-                    "Filename": fname,
-                    "Format": "GKG 2.1",
-                    "Batch / Run ID": bres.batch_id,
-                    "Status": bres.status,
-                    "Raw Records": bres.raw_record_count,
-                    "Processed Records": bres.processed_count,
-                    "Invalid": bres.invalid_count,
-                    "Duplicates Removed": bres.within_batch_duplicates + bres.cross_batch_duplicates,
-                    "Notes": note,
-                }
-            )
+    rows_summary: list[dict[str, Any]] = []
+    processed_files = 0
+    skipped_files = 0
+    failed_files = len(load_errors)
+    records_written = 0
+    dups_removed = 0
 
-        for fname, eres in generic_results:
-            if eres.status in ("success", "partial_success"):
-                processed_files += 1
-                records_written += eres.processed_count
-            else:
-                failed_files += 1
-            dups_removed += eres.duplicate_count
-            rows_summary.append(
-                {
-                    "Filename": fname,
-                    "Format": eres.schema_type,
-                    "Batch / Run ID": eres.run_id,
-                    "Status": eres.status,
-                    "Raw Records": eres.loaded_count,
-                    "Processed Records": eres.processed_count,
-                    "Invalid": eres.invalid_count,
-                    "Duplicates Removed": eres.duplicate_count,
-                    "Notes": "; ".join(eres.errors) if eres.errors else "Processed cleanly.",
-                }
-            )
-
-        rows_summary.extend(load_errors)
-
-        if failed_files > 0 and processed_files == 0 and skipped_files == 0:
-            st.error("Processing failed for all uploaded files.")
-        elif failed_files > 0:
-            st.warning("Processing completed with one or more errors.")
-        elif skipped_files > 0 and processed_files == 0:
-            st.info("Uploaded batch(es) were already processed previously; existing Parquet data preserved.")
+    for fname, bres in batch_results:
+        if bres.status in ("success", "partial_success"):
+            processed_files += 1
+            records_written += bres.processed_count
+        elif bres.status == "skipped_existing":
+            skipped_files += 1
         else:
-            st.success("Uploaded dataset(s) processed and saved to Parquet. Explore results in the Analytics Dashboard tab.")
+            failed_files += 1
+        dups_removed += bres.within_batch_duplicates + bres.cross_batch_duplicates
+        note = (
+            "Already processed previously (skipped idempotently)."
+            if bres.status == "skipped_existing"
+            else ("; ".join(bres.errors) if bres.errors else "Processed cleanly.")
+        )
+        rows_summary.append(
+            {
+                "Filename": fname,
+                "Format": "GKG 2.1",
+                "Batch / Run ID": bres.batch_id,
+                "Status": bres.status,
+                "Raw Records": bres.raw_record_count,
+                "Processed Records": bres.processed_count,
+                "Invalid": bres.invalid_count,
+                "Duplicates Removed": bres.within_batch_duplicates + bres.cross_batch_duplicates,
+                "Notes": note,
+            }
+        )
 
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Processed", f"{processed_files:,}")
-        m2.metric("Skipped (Existing)", f"{skipped_files:,}")
-        m3.metric("Failed", f"{failed_files:,}")
-        m4.metric("Unique Records Written", f"{records_written:,}")
-        m5.metric("Duplicates Removed", f"{dups_removed:,}")
+    for fname, eres in generic_results:
+        if eres.status in ("success", "partial_success"):
+            processed_files += 1
+            records_written += eres.processed_count
+        else:
+            failed_files += 1
+        dups_removed += eres.duplicate_count
+        rows_summary.append(
+            {
+                "Filename": fname,
+                "Format": eres.schema_type,
+                "Batch / Run ID": eres.run_id,
+                "Status": eres.status,
+                "Raw Records": eres.loaded_count,
+                "Processed Records": eres.processed_count,
+                "Invalid": eres.invalid_count,
+                "Duplicates Removed": eres.duplicate_count,
+                "Notes": "; ".join(eres.errors) if eres.errors else "Processed cleanly.",
+            }
+        )
 
-        st.dataframe(pd.DataFrame(rows_summary), use_container_width=True, hide_index=True)
+    rows_summary.extend(load_errors)
 
-        # Download & report details (Parquet, TXT/JSON reports, Rejected CSV when present)
-        if len(batch_results) == 1 and not generic_results and not load_errors:
-            _, bres = batch_results[0]
+    if failed_files > 0 and processed_files == 0 and skipped_files == 0:
+        st.error("Processing failed for all uploaded files.")
+    elif failed_files > 0:
+        st.warning("Processing completed with one or more errors.")
+    elif skipped_files > 0 and processed_files == 0:
+        st.info("Uploaded batch(es) were already processed previously; existing Parquet data preserved.")
+    else:
+        st.success("Uploaded dataset(s) processed and saved to Parquet. Explore the updated insights below.")
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Processed", f"{processed_files:,}")
+    m2.metric("Skipped (Existing)", f"{skipped_files:,}")
+    m3.metric("Failed", f"{failed_files:,}")
+    m4.metric("Unique Records Written", f"{records_written:,}")
+    m5.metric("Duplicates Removed", f"{dups_removed:,}")
+
+    st.dataframe(pd.DataFrame(rows_summary), use_container_width=True, hide_index=True)
+
+    # Download & report details (Parquet, TXT/JSON reports, Rejected CSV when present)
+    if len(batch_results) == 1 and not generic_results and not load_errors:
+        _, bres = batch_results[0]
+        if bres.report_path and bres.report_path.exists():
+            with st.expander("View Processing Report"):
+                st.code(bres.report_path.read_text(encoding="utf-8"), language="text")
+        _render_file_output_downloads(
+            parquet_path=bres.parquet_path,
+            txt_report_path=bres.report_path,
+            json_report_path=bres.report_json_path,
+            rejected_path=bres.rejected_path,
+            key_prefix=f"dl_single_batch_{bres.run_id}",
+        )
+    elif len(generic_results) == 1 and not batch_results and not load_errors:
+        _, eres = generic_results[0]
+        with st.expander("View ETL Processing Summary & Paths", expanded=False):
+            st.code(eres.format_summary(), language="text")
+        if eres.processed_df is not None and not eres.processed_df.empty:
+            with st.expander(f"Processed Output Preview (First {DEFAULT_PREVIEW_ROWS} Rows)", expanded=False):
+                st.dataframe(eres.processed_df.head(DEFAULT_PREVIEW_ROWS), use_container_width=True)
+        _render_file_output_downloads(
+            parquet_path=eres.output_path,
+            txt_report_path=eres.report_path,
+            json_report_path=eres.report_json_path,
+            rejected_path=eres.rejected_path,
+            key_prefix=f"dl_single_generic_{eres.run_id}",
+        )
+    else:
+        st.markdown("#### Generated Output Downloads")
+        for idx, (fname, bres) in enumerate(batch_results):
+            st.markdown(f"**{fname}** (`{bres.batch_id}` — `{bres.status}`)")
             if bres.report_path and bres.report_path.exists():
-                with st.expander("View Processing Report"):
+                with st.expander(f"View Report — {fname}"):
                     st.code(bres.report_path.read_text(encoding="utf-8"), language="text")
             _render_file_output_downloads(
                 parquet_path=bres.parquet_path,
                 txt_report_path=bres.report_path,
                 json_report_path=bres.report_json_path,
                 rejected_path=bres.rejected_path,
-                key_prefix=f"dl_single_batch_{bres.run_id}",
+                key_prefix=f"dl_multi_batch_{idx}_{bres.run_id}",
             )
-        elif len(generic_results) == 1 and not batch_results and not load_errors:
-            _, eres = generic_results[0]
-            with st.expander("View ETL Processing Summary & Paths", expanded=True):
+        for idx, (fname, eres) in enumerate(generic_results):
+            st.markdown(f"**{fname}** (`{eres.run_id}` — `{eres.status}`)")
+            with st.expander(f"View Report — {fname}"):
                 st.code(eres.format_summary(), language="text")
-            if eres.processed_df is not None and not eres.processed_df.empty:
-                st.subheader("Processed Output Preview")
-                st.dataframe(eres.processed_df.head(preview_rows), use_container_width=True)
             _render_file_output_downloads(
                 parquet_path=eres.output_path,
                 txt_report_path=eres.report_path,
                 json_report_path=eres.report_json_path,
                 rejected_path=eres.rejected_path,
-                key_prefix=f"dl_single_generic_{eres.run_id}",
+                key_prefix=f"dl_multi_generic_{idx}_{eres.run_id}",
             )
-        else:
-            st.markdown("#### Generated Output Downloads")
-            for idx, (fname, bres) in enumerate(batch_results):
-                st.markdown(f"**{fname}** (`{bres.batch_id}` — `{bres.status}`)")
-                if bres.report_path and bres.report_path.exists():
-                    with st.expander(f"View Report — {fname}"):
-                        st.code(bres.report_path.read_text(encoding="utf-8"), language="text")
-                _render_file_output_downloads(
-                    parquet_path=bres.parquet_path,
-                    txt_report_path=bres.report_path,
-                    json_report_path=bres.report_json_path,
-                    rejected_path=bres.rejected_path,
-                    key_prefix=f"dl_multi_batch_{idx}_{bres.run_id}",
-                )
-            for idx, (fname, eres) in enumerate(generic_results):
-                st.markdown(f"**{fname}** (`{eres.run_id}` — `{eres.status}`)")
-                with st.expander(f"View Report — {fname}"):
-                    st.code(eres.format_summary(), language="text")
-                _render_file_output_downloads(
-                    parquet_path=eres.output_path,
-                    txt_report_path=eres.report_path,
-                    json_report_path=eres.report_json_path,
-                    rejected_path=eres.rejected_path,
-                    key_prefix=f"dl_multi_generic_{idx}_{eres.run_id}",
-                )
 
 
-def _render_analytics_dashboard_tab() -> None:
-    """Render the Analytics Dashboard reading processed Parquet data directly."""
-    st.subheader("Analytics Dashboard")
+def _get_processed_data_fingerprint(parquet_files: list[Path]) -> tuple[tuple[str, int, int], ...]:
+    """Snapshot file sizes and mtimes so analytics refreshes automatically when new Parquets arrive."""
+    entries: list[tuple[str, int, int]] = []
+    for p in parquet_files:
+        try:
+            stat = p.stat()
+            entries.append((str(p), stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            continue
+    return tuple(entries)
+
+
+def _render_analytics_section(data_dir: Path) -> None:
+    """Render Section 3: Integrated Analytics Dashboard reading processed Parquet files."""
+    st.markdown("## 3. Analytics Dashboard")
     st.caption(
-        "Reads processed Parquet datasets from `data/processed/` without re-running ETL."
+        "Reads processed Parquet datasets directly from local storage without re-running ETL."
     )
 
-    batches_table = list_processed_batches(DATA_OUTPUT_DIR, include_standalone=True)
-    batch_only_files = sorted((DATA_OUTPUT_DIR / "processed" / "batches").glob("*.parquet"))
-    standalone_files = list_processed_datasets(DATA_OUTPUT_DIR / "processed")
+    batches_table = list_processed_batches(data_dir, include_standalone=True)
+    batch_only_files = sorted((data_dir / "processed" / "batches").glob("*.parquet"))
+    standalone_files = list_processed_datasets(data_dir / "processed")
     all_parquet_files = batch_only_files + [
         p for p in standalone_files if p not in batch_only_files
     ]
 
     if not all_parquet_files and batches_table.empty:
         st.info(
-            "No processed datasets found yet. Go to **Upload & Process** to upload and process a file."
+            "No processed datasets found yet. Upload and process a dataset in Section 1 above to view analytics."
         )
         return
 
@@ -523,6 +695,7 @@ def _render_analytics_dashboard_tab() -> None:
     batch_end_filter: str = ""
     pub_start_filter: str = ""
     pub_end_filter: str = ""
+    data_fingerprint = _get_processed_data_fingerprint(all_parquet_files)
 
     if dataset_scope == "Single Dataset":
         file_options = {p.name: p for p in all_parquet_files}
@@ -531,10 +704,10 @@ def _render_analytics_dashboard_tab() -> None:
             options=list(file_options.keys()),
         )
         selected_path = file_options[selected_name]
-        run_key = ("single", str(selected_path), top_n, freq_code)
+        run_key = ("single", str(selected_path), top_n, freq_code, data_fingerprint)
     else:
         ctrl_col1.caption("Combines all uploaded and processed datasets with cross-batch deduplication.")
-        with st.expander("Optional Time Range Filters"):
+        with st.expander("Optional Time Range Filters", expanded=False):
             f_col1, f_col2, f_col3, f_col4 = st.columns(4)
             batch_start_filter = f_col1.text_input("Batch Start (UTC, optional)", value="")
             batch_end_filter = f_col2.text_input("Batch End (UTC, optional)", value="")
@@ -562,16 +735,25 @@ def _render_analytics_dashboard_tab() -> None:
             pub_end_filter.strip(),
             top_n,
             freq_code,
+            data_fingerprint,
         )
 
-    if st.button("Generate Analytical Summary", type="primary"):
+    manual_trigger = st.button("Generate Analytical Summary", type="primary")
+    needs_compute = (
+        manual_trigger
+        or st.session_state.get("phase2_analysis") is None
+        or st.session_state.get("phase2_df") is None
+        or st.session_state.get("phase2_analysis_key") != run_key
+    )
+
+    if needs_compute:
         with st.spinner("Computing exploratory analytics..."):
             combine_info: dict[str, Any] | None = None
             if dataset_scope == "Single Dataset" and selected_path is not None:
                 df_processed = load_processed_parquet(selected_path)
             else:
                 df_processed, combine_info = load_combined_batches(
-                    DATA_OUTPUT_DIR,
+                    data_dir,
                     include_standalone=include_standalone_in_combined,
                     batch_start=batch_start_filter or None,
                     batch_end=batch_end_filter or None,
@@ -585,16 +767,9 @@ def _render_analytics_dashboard_tab() -> None:
             st.session_state["phase2_combine_info"] = combine_info
             st.session_state["phase2_analysis"] = analysis
 
-    analysis: dict[str, Any] | None = st.session_state.get("phase2_analysis")
-    df_loaded: pd.DataFrame | None = st.session_state.get("phase2_df")
+    analysis: dict[str, Any] = st.session_state["phase2_analysis"]
+    df_loaded: pd.DataFrame = st.session_state["phase2_df"]
     combine_info: dict[str, Any] | None = st.session_state.get("phase2_combine_info")
-    if (
-        analysis is None
-        or df_loaded is None
-        or st.session_state.get("phase2_analysis_key") != run_key
-    ):
-        st.info("Click **Generate Analytical Summary** to explore the selected dataset.")
-        return
 
     if combine_info is not None:
         st.caption(
@@ -670,9 +845,12 @@ def _render_analytics_dashboard_tab() -> None:
                 y="record_count",
                 title="Records per GDELT 15-Minute Update Batch (UTC)",
                 labels={"batch_timestamp_utc": "Batch Timestamp (UTC)", "record_count": "Records"},
+                **_PLOTLY_THEME,
             )
+            fig_batch.update_layout(**_PLOTLY_DARK_LAYOUT)
             st.plotly_chart(fig_batch, use_container_width=True)
-            st.dataframe(time_res["batch_timeline"], use_container_width=True, hide_index=True)
+            with st.expander("Batch Timeline Table", expanded=False):
+                st.dataframe(time_res["batch_timeline"], use_container_width=True, hide_index=True)
         else:
             st.warning(time_res["batch_note"] or "No GKG batch timestamps available.")
 
@@ -695,9 +873,12 @@ def _render_analytics_dashboard_tab() -> None:
                     y="article_count",
                     title=f"GDELT Document/Update Volume by V2.1DATE ({freq_label})",
                     labels={"period": "V2.1DATE Period", "article_count": "Records"},
+                    **_PLOTLY_THEME,
                 )
+                fig_time.update_layout(**_PLOTLY_DARK_LAYOUT)
                 st.plotly_chart(fig_time, use_container_width=True)
-                st.dataframe(trend_df, use_container_width=True, hide_index=True)
+                with st.expander("Period Breakdown Table", expanded=False):
+                    st.dataframe(trend_df, use_container_width=True, hide_index=True)
             elif len(trend_df) == 1:
                 single_period = str(trend_df["period"].iloc[0])
                 single_count = int(trend_df["article_count"].iloc[0])
@@ -715,9 +896,12 @@ def _render_analytics_dashboard_tab() -> None:
                         y="record_count",
                         title="Records by Distinct GDELT Document/Update Timestamp (V2.1DATE)",
                         labels={"timestamp": "V2.1DATE Timestamp", "record_count": "Records"},
+                        **_PLOTLY_THEME,
                     )
+                    fig_pub_ts.update_layout(**_PLOTLY_DARK_LAYOUT)
                     st.plotly_chart(fig_pub_ts, use_container_width=True)
-                    st.dataframe(batches_pub_df, use_container_width=True, hide_index=True)
+                    with st.expander("Distinct V2.1DATE Timestamps", expanded=False):
+                        st.dataframe(batches_pub_df, use_container_width=True, hide_index=True)
             else:
                 st.warning(time_res["note"] or "No valid V2.1DATE timestamps available.")
 
@@ -729,13 +913,10 @@ def _render_analytics_dashboard_tab() -> None:
         )
         _render_batch_time_view()
     else:
-        v21_tab, batch_tab = st.tabs(
-            ["GDELT Document/Update Timestamp (V2.1DATE)", "Batch-Time Analysis (UTC)"]
-        )
-        with v21_tab:
-            _render_v21_date_view()
-        with batch_tab:
-            _render_batch_time_view()
+        st.markdown("#### Batch-Time Analysis (UTC)")
+        _render_batch_time_view()
+        st.markdown("#### GDELT Document/Update Timestamp (V2.1DATE)")
+        _render_v21_date_view()
 
     # 3. Theme Exploration
     st.markdown("### 3. Theme Exploration")
@@ -764,7 +945,7 @@ def _render_analytics_dashboard_tab() -> None:
         st.dataframe(matching_theme_df, use_container_width=True, hide_index=True)
 
         top_themes = themes_res["top_themes"]
-        with st.expander(f"Top {len(top_themes)} Themes & GKG Theme Taxonomy"):
+        with st.expander(f"Top {len(top_themes)} Themes & GKG Theme Taxonomy", expanded=False):
             fig_themes = px.bar(
                 top_themes.sort_values("record_count", ascending=True),
                 x="record_count",
@@ -772,7 +953,9 @@ def _render_analytics_dashboard_tab() -> None:
                 orientation="h",
                 title=f"Top {len(top_themes)} GKG Themes (Unique Records per Theme)",
                 labels={"record_count": "Record Count", "theme": "Theme"},
+                **_PLOTLY_THEME,
             )
+            fig_themes.update_layout(**_PLOTLY_DARK_LAYOUT)
             st.plotly_chart(fig_themes, use_container_width=True)
             st.dataframe(top_themes, use_container_width=True, hide_index=True)
             st.markdown("**GKG Theme Taxonomy Groups**")
@@ -794,9 +977,12 @@ def _render_analytics_dashboard_tab() -> None:
             orientation="h",
             title=f"Top {len(top_sources)} Publishers by Record Count",
             labels={"article_count": "Records", "source": "Publisher"},
+            **_PLOTLY_THEME,
         )
+        fig_src.update_layout(**_PLOTLY_DARK_LAYOUT)
         st.plotly_chart(fig_src, use_container_width=True)
-        st.dataframe(top_sources, use_container_width=True, hide_index=True)
+        with st.expander("Publisher Distribution Table", expanded=False):
+            st.dataframe(top_sources, use_container_width=True, hide_index=True)
 
         selected_source = st.selectbox(
             "Select a Publisher to Inspect Matching Records",
@@ -824,9 +1010,12 @@ def _render_analytics_dashboard_tab() -> None:
                 orientation="h",
                 title="Top Mentioned People (Deduplicated per Record)",
                 labels={"record_count": "Record Count", "person": "Person"},
+                **_PLOTLY_THEME,
             )
+            fig_p.update_layout(**_PLOTLY_DARK_LAYOUT)
             st.plotly_chart(fig_p, use_container_width=True)
-            st.dataframe(ent_res["top_persons"], use_container_width=True, hide_index=True)
+            with st.expander("Top Mentioned People Table", expanded=False):
+                st.dataframe(ent_res["top_persons"], use_container_width=True, hide_index=True)
         else:
             st.info("No person entities found.")
     with e_col2:
@@ -838,9 +1027,13 @@ def _render_analytics_dashboard_tab() -> None:
                 orientation="h",
                 title="Top Mentioned Organizations (Deduplicated per Record)",
                 labels={"record_count": "Record Count", "organization": "Organization"},
+                template="plotly_dark",
+                color_discrete_sequence=["#14B8A6"],
             )
+            fig_o.update_layout(**_PLOTLY_DARK_LAYOUT)
             st.plotly_chart(fig_o, use_container_width=True)
-            st.dataframe(ent_res["top_organizations"], use_container_width=True, hide_index=True)
+            with st.expander("Top Mentioned Organizations Table", expanded=False):
+                st.dataframe(ent_res["top_organizations"], use_container_width=True, hide_index=True)
         else:
             st.info("No organization entities found.")
 
@@ -872,13 +1065,13 @@ def _render_analytics_dashboard_tab() -> None:
         st.dataframe(matching_ent_df, use_container_width=True, hide_index=True)
 
 
-def _render_data_history_tab() -> None:
-    """Render processed upload inventory and ETL report inspection."""
-    st.subheader("Data History & Processing Reports")
-    dirs = ensure_storage_dirs(DATA_OUTPUT_DIR)
+def _render_data_history_section(data_dir: Path) -> None:
+    """Render Section 4: Processed batch inventory and historical ETL report inspection."""
+    st.markdown("## 4. Data History")
+    st.caption("Processed dataset inventory and archived ETL run reports.")
+    dirs = ensure_storage_dirs(data_dir)
 
-    st.markdown("### 1. Processed Datasets & Upload History")
-    batches_df = list_processed_batches(DATA_OUTPUT_DIR, include_standalone=True)
+    batches_df = list_processed_batches(data_dir, include_standalone=True)
     if batches_df.empty:
         st.info("No processed datasets or uploaded batches recorded yet.")
     else:
@@ -900,45 +1093,49 @@ def _render_data_history_tab() -> None:
         ]
         st.dataframe(batches_df[display_cols], use_container_width=True, hide_index=True)
 
-    st.markdown("### 2. Processing Reports")
     report_files = sorted(dirs["reports"].glob("*_report.txt"), reverse=True)
-    if report_files:
-        r_options = {p.name: p for p in report_files}
-        chosen_rep = st.selectbox("Inspect Processing Report", options=list(r_options.keys()))
-        st.code(r_options[chosen_rep].read_text(encoding="utf-8"), language="text")
-    else:
-        st.caption("No processing reports found yet.")
+    with st.expander("Historical Processing Reports", expanded=False):
+        if report_files:
+            r_options = {p.name: p for p in report_files}
+            chosen_rep = st.selectbox("Inspect Processing Report", options=list(r_options.keys()))
+            st.code(r_options[chosen_rep].read_text(encoding="utf-8"), language="text")
+        else:
+            st.caption("No processing reports found yet.")
 
 
 def main() -> None:
-    st.set_page_config(page_title="InsightGraph — News Data Analytics Platform", layout="wide")
-
-    st.title("InsightGraph — News Data Analytics Platform")
-    st.caption("Upload Data → Process Data → Explore Insights")
-
-    st.sidebar.header("Settings")
-    selected_mode = st.sidebar.selectbox(
-        "Dataset Format Mode",
-        options=list(FORMAT_MODE_OPTIONS.keys()),
-        index=0,
-        help="Leave on Auto-detect for GDELT GKG 2.1 (.zip/.gz/.tsv/.gkg) or CSV/JSON/JSONL files.",
+    st.set_page_config(
+        page_title="InsightGraph — News Data Analytics Platform",
+        layout="wide",
+        initial_sidebar_state="collapsed",
     )
-    dataset_format = FORMAT_MODE_OPTIONS[selected_mode]
-    preview_rows = st.sidebar.slider("Preview rows", min_value=5, max_value=100, value=20)
+    _inject_page_styles()
 
-    tab_upload, tab_analytics, tab_history = st.tabs(
-        [
-            "Upload & Process",
-            "Analytics Dashboard",
-            "Data History",
-        ]
+    st.markdown(
+        """
+        <div class="ig-hero">
+            <h1>InsightGraph — News Data Analytics Platform</h1>
+            <p>Upload Data → Process Data → Explore Insights in one unified Parquet-backed workspace.</p>
+            <div class="ig-flow-strip">
+                <span class="ig-flow-step">1. Upload Datasets</span>
+                <span class="ig-flow-step">2. Processing Results</span>
+                <span class="ig-flow-step">3. Analytics Dashboard</span>
+                <span class="ig-flow-step">4. Data History</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
-    with tab_upload:
-        _render_upload_and_process_tab(dataset_format, preview_rows)
-    with tab_analytics:
-        _render_analytics_dashboard_tab()
-    with tab_history:
-        _render_data_history_tab()
+
+    data_dir = _get_data_output_dir()
+
+    _render_upload_section(data_dir)
+    st.divider()
+    _render_processing_results_section()
+    st.divider()
+    _render_analytics_section(data_dir)
+    st.divider()
+    _render_data_history_section(data_dir)
 
 
 if __name__ == "__main__":

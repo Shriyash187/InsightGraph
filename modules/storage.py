@@ -518,14 +518,18 @@ def load_combined_batches(
     for _, row in target_df.iterrows():
         pq_raw = row["parquet_path"]
         bid = str(row["batch_id"])
-        if not pq_raw or not Path(pq_raw).exists():
+        if pq_raw is None or pd.isna(pq_raw) or not str(pq_raw).strip():
+            info["skipped_missing_or_corrupt"].append({"batch_id": bid, "reason": "Missing Parquet file"})
+            continue
+        pq_path = Path(str(pq_raw))
+        if not pq_path.exists():
             info["skipped_missing_or_corrupt"].append({"batch_id": bid, "reason": "Missing Parquet file"})
             continue
         try:
             if columns is not None:
                 import pyarrow.parquet as pq
 
-                schema_names = set(pq.ParquetFile(pq_raw).schema_arrow.names)
+                schema_names = set(pq.ParquetFile(pq_path).schema_arrow.names)
                 read_cols = [c for c in list(dict.fromkeys(list(columns) + ["GKGRECORDID"])) if c in schema_names]
                 if need_pub_filter:
                     for pub_cand in ("gkg_publication_date", "gkg_date"):
@@ -533,9 +537,9 @@ def load_combined_batches(
                             read_cols.append(pub_cand)
                             if pub_cand not in columns:
                                 extra_pub_cols_loaded.add(pub_cand)
-                part = pd.read_parquet(pq_raw, columns=read_cols or None, engine="pyarrow")
+                part = pd.read_parquet(pq_path, columns=read_cols or None, engine="pyarrow")
             else:
-                part = pd.read_parquet(pq_raw, engine="pyarrow")
+                part = pd.read_parquet(pq_path, engine="pyarrow")
         except Exception as exc:
             logger.warning("Skipping corrupted/unreadable Parquet '%s': %s", pq_raw, exc)
             info["skipped_missing_or_corrupt"].append({"batch_id": bid, "reason": str(exc)})
